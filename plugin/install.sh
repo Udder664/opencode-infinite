@@ -1,0 +1,241 @@
+#!/usr/bin/env bash
+# Installs the OpenCode Infinite plugin from this folder on Linux:
+#
+#   1. builds the Rust sidecar into plugin/sidecar/bin (uses cargo),
+#   2. stages wireproxy-linux-<arch> beside it (uses a prebuilt copy or downloads the pinned,
+#      checksum-verified release) and checks that Tor is available,
+#   3. stages the Auto JB presets from ../agents,
+#   4. adds this plugin folder to the global opencode.json without touching any other setting,
+#   5. with --run, starts `opencode`; with --smoke, checks the local sidecar control API first.
+#
+# Usage:
+#   bash plugin/install.sh [--run] [--smoke] [--skip-build] [--skip-register]
+set -euo pipefail
+
+pluginDir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+sidecarDir="$pluginDir/sidecar"
+binDir="$sidecarDir/bin"
+config="${OPENCODE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/opencode/opencode.json}"
+runOpenCode=0
+smoke=0
+skipBuild=0
+skipRegister=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --run) runOpenCode=1 ;;
+    --smoke) smoke=1 ;;
+    --skip-build) skipBuild=1 ;;
+    --skip-register) skipRegister=1 ;;
+    -h|--help)
+      sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *) echo "unknown option: $arg (try --help)" >&2; exit 2 ;;
+  esac
+done
+
+step() { printf '\033[36m==> %s\033[0m\n' "$*"; }
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+arch() {
+  case "$(uname -m)" in
+    x86_64|amd64) echo amd64 ;;
+    aarch64|arm64) echo arm64 ;;
+    *) die "unsupported architecture: $(uname -m)" ;;
+  esac
+}
+engineArch() {
+  case "$(uname -m)" in
+    x86_64|amd64) echo x64 ;;
+    aarch64|arm64) echo arm64 ;;
+    *) die "unsupported architecture: $(uname -m)" ;;
+  esac
+}
+
+installSidecar() {
+  local binary="$binDir/infinite-sidecar"
+  local needBuild=0
+  if [ ! -x "$binary" ]; then
+    needBuild=1
+  elif [ -n "$(find "$sidecarDir/src" "$sidecarDir/vendor" "$sidecarDir/Cargo.toml" "$sidecarDir/Cargo.lock" -newer "$binary" -print -quit 2>/dev/null)" ]; then
+    needBuild=1
+  fi
+  if [ "$needBuild" = 1 ] && [ "$skipBuild" = 0 ]; then
+    command -v cargo >/dev/null 2>&1 || die "cargo not found. Install Rust (https://rustup.rs), or place a prebuilt infinite-sidecar in plugin/sidecar/bin and use --skip-build."
+    step 'Building the Rust sidecar (cargo build --release --locked)'
+    cargo build --release --locked --manifest-path "$sidecarDir/Cargo.toml"
+    mkdir -p "$binDir"
+    cp "$sidecarDir/target/release/infinite-sidecar" "$binary"
+    chmod +x "$binary"
+  fi
+  [ -x "$binary" ] || die "sidecar binary missing: $binary"
+}
+
+installWireproxy() {
+  local target="$binDir/wireproxy-linux-$(engineArch)"
+  if [ -x "$target" ]; then return; fi
+  local found
+  found="$(command -v wireproxy 2>/dev/null || true)"
+  if [ -n "$found" ] && [ -x "$found" ]; then
+    step "Copying wireproxy from $found"
+    install -m 755 "$found" "$target"
+    return
+  fi
+  local a url sum tmp
+  a="$(arch)"
+  case "$a" in
+    amd64) sum='e88c1d090740373fc606c1bafd81d9a5eadc642cce5667616e20e9d7a444f51c' ;;
+    arm64) sum='370e00bd2167960d1ecd1c3c1439715bbaa94a0a110a2040468670c9af6021b6' ;;
+  esac
+  url="https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_linux_${a}.tar.gz"
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' RETURN
+  step "Downloading wireproxy 1.1.3 (linux-$a, verified)"
+  curl -fsSL -m 120 -o "$tmp/wireproxy.tar.gz" "$url"
+  printf '%s  %s\n' "$sum" "$tmp/wireproxy.tar.gz" | sha256sum -c - >/dev/null
+  tar -xzf "$tmp/wireproxy.tar.gz" -C "$tmp" wireproxy
+  install -m 755 "$tmp/wireproxy" "$target"
+}
+
+installTor() {
+  if command -v tor >/dev/null 2>&1 || [ -x /usr/sbin/tor ] || [ -x /usr/local/bin/tor ]; then
+    step "Tor found: $(command -v tor || echo /usr/sbin/tor)"
+    return
+  fi
+  if [ -x "$binDir/tor/tor" ]; then
+    step "Tor found: $binDir/tor/tor"
+    return
+  fi
+  echo 'warning: Tor was not found. The TOR mode will be unavailable until you install it (sudo apt install tor) or put a tor binary in plugin/sidecar/bin/tor/tor.' >&2
+}
+
+installAgents() {
+  local source="$pluginDir/../agents"
+  local target="$binDir/agents"
+  [ -d "$source" ] || return 0
+  mkdir -p "$target"
+  local changed=0 file name
+  for file in "$source"/*.md; do
+    [ -f "$file" ] || continue
+    name="$(basename "$file")"
+    if ! cmp -s "$file" "$target/$name"; then
+      cp "$file" "$target/$name"
+      changed=1
+    fi
+  done
+  for file in "$target"/*.md; do
+    [ -f "$file" ] || continue
+    name="$(basename "$file")"
+    if [ ! -f "$source/$name" ]; then rm -f "$file"; changed=1; fi
+  done
+  [ "$changed" = 1 ] && step "Staged Auto JB presets in $target"
+  return 0
+}
+
+registerPlugin() {
+  mkdir -p "$(dirname "$config")"
+  if ! command -v python3 >/dev/null 2>&1; then
+    die "python3 is required to edit $config; re-run with --skip-register to skip registration"
+  fi
+  PLUGIN_PATH="$pluginDir" CONFIG_FILE="$config" python3 - <<'PY'
+import json, os, shutil, sys
+config = os.environ["CONFIG_FILE"]
+want = os.environ["PLUGIN_PATH"].rstrip("/")
+if os.path.exists(config):
+    try:
+        with open(config, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception as e:
+        sys.exit(f"cannot parse {config}: {e}")
+    if not isinstance(cfg, dict):
+        sys.exit(f"{config} is not a JSON object")
+    backup = config + ".bak-opencode-infinite"
+    if not os.path.exists(backup):
+        shutil.copy2(config, backup)
+else:
+    cfg = {"$schema": "https://opencode.ai/config.json", "plugins": []}
+plugins = cfg.get("plugins") or []
+if not isinstance(plugins, list):
+    sys.exit(f"{config}: 'plugins' is not a list")
+norm = lambda p: str(p).rstrip("/")
+if any(isinstance(p, str) and norm(p) == want for p in plugins):
+    print(f"==> Plugin already registered in {config}")
+    sys.exit(0)
+plugins.append(want)
+cfg["plugins"] = plugins
+with open(config, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, ensure_ascii=False, separators=(",", ":"))
+    f.write("\n")
+print(f"==> Registered {want} in {config}")
+PY
+}
+
+invokeSmoke() {
+  step 'Smoke test: starting sidecar with a temporary state directory'
+  local tmp port tokenFile token control proc pid i status
+  tmp="$(mktemp -d)"
+  port="$(python3 - <<'PY'
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+)"
+  control="http://127.0.0.1:$port"
+  printf '{"mode":"NONE","auto":true,"autoRoute":false,"attempts":15}\n' > "$tmp/infinite.json"
+  INFINITE_STATE_DIR="$tmp" INFINITE_HOST_LOOK_DIR="$tmp" INFINITE_CONTROL_PORT="$port" \
+    "$binDir/infinite-sidecar" > "$tmp/sidecar.log" 2>&1 &
+  pid=$!
+  cleanupSmoke() {
+    if [ -n "${token:-}" ]; then
+      curl -fsS -m 5 -X POST -H "Authorization: Bearer $token" "$control/stop" >/dev/null 2>&1 || true
+    fi
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    rm -rf "$tmp"
+  }
+  trap cleanupSmoke RETURN
+  status=""
+  token=""
+  for i in $(seq 1 40); do
+    sleep 0.25
+    [ -f "$tmp/control.token" ] || continue
+    token="$(tr -d '[:space:]' < "$tmp/control.token")"
+    [ -n "$token" ] || continue
+    status="$(curl -fsS -m 2 -H "Authorization: Bearer $token" "$control/status" 2>/dev/null || true)"
+    if printf '%s' "$status" | grep -q '"ok":true'; then break; fi
+  done
+  printf '%s' "$status" | grep -q '"ok":true' || die "sidecar did not answer on $control: $(tail -5 "$tmp/sidecar.log" 2>/dev/null)"
+  local tokens options
+  tokens="$(curl -fsS -m 5 -H "Authorization: Bearer $token" "$control/tokens")"
+  options="$(curl -fsS -m 5 -H "Authorization: Bearer $token" "$control/options")"
+  TOKENS="$tokens" OPTIONS="$options" STATUS="$status" python3 - <<'PY'
+import json, os
+s = json.loads(os.environ["STATUS"])
+t = json.loads(os.environ["TOKENS"])
+o = json.loads(os.environ["OPTIONS"])
+print("sidecar: mode=%s active=%s ip=%s warp_tunnel=%s tor=%s tokens_all=%s auto=%s attempts=%s" % (
+    s.get("mode"), s.get("active"), s.get("ip") or "-", s.get("warp_direct"), s.get("tor"),
+    (t.get("allTime") or {}).get("total"), o.get("auto"), o.get("attempts")))
+PY
+}
+
+installSidecar
+installWireproxy
+installTor
+installAgents
+[ "$skipRegister" = 1 ] || registerPlugin
+[ "$smoke" = 1 ] && invokeSmoke
+
+echo
+echo "Plugin ready: $pluginDir"
+echo 'In OpenCode, run /infinite status or /infinite new-ip inside a chat.'
+echo 'Restart OpenCode if it was already running before this install.'
+
+if [ "$runOpenCode" = 1 ]; then
+  command -v opencode >/dev/null 2>&1 || die 'opencode CLI not found on PATH'
+  step 'Starting opencode'
+  exec opencode
+fi
