@@ -80,22 +80,68 @@ type Status = {
   options?: Options
 }
 
-const MODES: { id: string; label: string; category: string; footer: string; tone: "on" | "off" | "info" | "warn" }[] = [
-  { id: "AUTO", label: "Auto", category: "Automatic", footer: "recommended", tone: "on" },
-  { id: "WARP", label: "WARP", category: "Tunnels", footer: "built-in", tone: "on" },
-  { id: "TOR", label: "Tor", category: "Tunnels", footer: "built-in", tone: "on" },
-  { id: "PROXY", label: "Proxy", category: "Proxies", footer: "proxy list", tone: "info" },
-  { id: "SOCKS", label: "SOCKS5", category: "Proxies", footer: "socks list", tone: "info" },
-  { id: "MULLVAD", label: "Mullvad", category: "App switchers", footer: "app", tone: "info" },
-  { id: "WINDSCRIBE", label: "Windscribe", category: "App switchers", footer: "app", tone: "info" },
-  { id: "PSIPHON", label: "Psiphon", category: "Networks", footer: "client", tone: "info" },
-  { id: "LANTERN", label: "Lantern", category: "Networks", footer: "client", tone: "info" },
-  { id: "URNETWORK", label: "URnetwork", category: "Networks", footer: "client", tone: "info" },
-  { id: "NONE", label: "None", category: "Direct", footer: "no tunnel", tone: "off" },
+const MODES: {
+  id: string
+  label: string
+  category: string
+  footer: string
+  tone: "on" | "off" | "info" | "warn"
+  description: string
+}[] = [
+  { id: "AUTO", label: "Auto", category: "Automatic", footer: "recommended", tone: "on", description: "WARP, proxies and Tor in order" },
+  { id: "WARP", label: "WARP", category: "Tunnels", footer: "built-in", tone: "on", description: "Cloudflare WARP tunnel" },
+  { id: "TOR", label: "Tor", category: "Tunnels", footer: "built-in", tone: "on", description: "Private Tor network" },
+  { id: "PROXY", label: "Proxy", category: "Proxies", footer: "proxy list", tone: "info", description: "Your proxies or the free list" },
+  { id: "SOCKS", label: "SOCKS5", category: "Proxies", footer: "socks list", tone: "info", description: "Your SOCKS5 servers" },
+  { id: "MULLVAD", label: "Mullvad", category: "App switchers", footer: "app", tone: "info", description: "Mullvad app server switcher" },
+  { id: "WINDSCRIBE", label: "Windscribe", category: "App switchers", footer: "app", tone: "info", description: "Windscribe server switcher" },
+  { id: "PSIPHON", label: "Psiphon", category: "Networks", footer: "client", tone: "info", description: "Psiphon tunnel client" },
+  { id: "LANTERN", label: "Lantern", category: "Networks", footer: "client", tone: "info", description: "Lantern network client" },
+  { id: "URNETWORK", label: "URnetwork", category: "Networks", footer: "client", tone: "info", description: "Residential exits network" },
+  { id: "NONE", label: "None", category: "Direct", footer: "no tunnel", tone: "off", description: "Direct connection, no proxy" },
 ]
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function msLabel(value: unknown): string {
+  const n = Number(value)
+  if (!Number.isFinite(n) || n < 0) return "?"
+  if (n < 1000) return `${Math.round(n)}ms`
+  if (n < 60_000) return `${(n / 1000).toFixed(1)}s`
+  return `${(n / 60_000).toFixed(1)}m`
+}
+
+function tokensText(t: Record<string, unknown>): string {
+  const allTime = isRecord(t.allTime) ? t.allTime : {}
+  const ipTokens = isRecord(t.ipTokens) ? t.ipTokens : {}
+  const lines = [
+    `tokens total=${String(allTime.total ?? 0)} input=${String(allTime.input ?? 0)} output=${String(allTime.output ?? 0)} reasoning=${String(allTime.reasoning ?? 0)}`,
+    `ip=${String(t.ip ?? "")} ipTotal=${String(ipTokens.total ?? 0)} ipChanges=${String(t.ipCount ?? 0)}`,
+    `openLimitEvents=${String(t.openLimitEvents ?? 0)} latestRecovery=${msLabel(t.latestRecoveryMs)} avgRecovery=${msLabel(t.avgRecoveryMs)}`,
+  ]
+  const perExit = Array.isArray(t.perExit) ? t.perExit : []
+  if (perExit.length) {
+    const rows = perExit.slice(0, 8).map((raw) => {
+      const e = isRecord(raw) ? raw : {}
+      const rate = Number(e.successRate)
+      return `  ${String(e.ip ?? "?")} ok=${String(e.ok ?? 0)}/${String(e.total ?? 0)} rate=${Number.isFinite(rate) ? `${Math.round(rate * 100)}%` : "?"}`
+    })
+    lines.push("perExit:", ...rows)
+  }
+  const events = Array.isArray(t.limitEvents) ? t.limitEvents : []
+  if (events.length) {
+    const rows = events.slice(-5).reverse().map((raw) => {
+      const e = isRecord(raw) ? raw : {}
+      const state = e.recoveredAt
+        ? `recovered in ${msLabel(e.recoveryMs)}${e.reason ? ` (${String(e.reason)})` : ""}`
+        : "open"
+      return `  ${String(e.kind ?? "limit")} ${new Date(Number(e.at) || 0).toISOString()} ${state}`
+    })
+    lines.push("recentLimitEvents:", ...rows)
+  }
+  return lines.join("\n")
 }
 
 async function request<T>(route: string, init?: RequestInit, timeoutMs = 1500): Promise<T | null> {
@@ -206,12 +252,19 @@ export default Plugin.define({
 
     const pickMode = async () => {
       const current = status()?.mode
-      const picked = await context.ui.dialog.select<string>({
+      const picked = await selectMenu({
         title: "Infinite: connection mode",
         placeholder: "Pick a connection mode",
         current,
         options: MODES.map((m) =>
-          menuOption({ title: m.label, value: m.id, category: m.category, footer: m.footer, tone: m.tone }),
+          menuOption({
+            title: m.label,
+            value: m.id,
+            category: m.category,
+            description: m.description,
+            footer: m.footer,
+            tone: m.tone,
+          }),
         ),
       })
       if (!picked) return
@@ -299,20 +352,40 @@ export default Plugin.define({
       category?: string
       disabled?: boolean
     }
+    const TITLE_WIDTH = 24
     const clip = (text: string, max = 24) => (text.length > max ? `${text.slice(0, max - 1)}…` : text)
     // OpenCode's DialogSelect draws footerColor; the plugin type omits it, so keep it hidden from TS.
     const menuOption = (option: MenuOption & { tone?: Tone }): MenuOption => {
       const { tone, ...rest } = option
+      const description = rest.description ? clip(rest.description, 30) : undefined
       return {
         ...rest,
+        ...(description ? { title: rest.title.padEnd(TITLE_WIDTH), description } : {}),
         ...(rest.footer ? { footer: clip(rest.footer) } : {}),
         ...(tone ? { footerColor: toneColor(tone) } : {}),
       } as MenuOption
     }
-    const toggleOption = (key: string, title: string, value: boolean, category?: string) =>
-      menuOption({ title, value: key, category, footer: onOff(value), tone: value ? "on" : "off" })
-    const textOption = (key: string, title: string, value: string, category?: string, tone: Tone = "info") =>
-      menuOption({ title, value: key, category, footer: value, tone })
+    // Plugin dialogs open at medium width and reset it on every show; resize right after opening.
+    const selectMenu = async (options: {
+      title: string
+      placeholder?: string
+      current?: string
+      options: MenuOption[]
+    }): Promise<string | undefined> => {
+      const pending = context.ui.dialog.select<string>(options)
+      context.ui.dialog.set({ size: "large" })
+      return pending
+    }
+    const toggleOption = (key: string, title: string, value: boolean, category?: string, description?: string) =>
+      menuOption({ title, value: key, category, description, footer: onOff(value), tone: value ? "on" : "off" })
+    const textOption = (
+      key: string,
+      title: string,
+      value: string,
+      category?: string,
+      tone: Tone = "info",
+      description?: string,
+    ) => menuOption({ title, value: key, category, description, footer: value, tone })
     const countList = (value?: string) => (value ? value.split(/[\s,;]+/).filter(Boolean).length : 0)
     const keyShort = (has?: boolean, vaulted?: boolean): [string, Tone] =>
       vaulted ? ["in vault", "on"] : has ? ["in config", "warn"] : ["not set", "off"]
@@ -338,16 +411,16 @@ export default Plugin.define({
       while (true) {
         const o = await loadOptions()
         if (!o) return
-        const picked = await context.ui.dialog.select<string>({
+        const picked = await selectMenu({
           title: "Infinite: rotation & retries",
           placeholder: "Pick a setting to change",
           options: [
-            toggleOption("auto", "Auto-rotate", o.auto !== false, "Automation"),
-            toggleOption("autoRoute", "Auto route", o.autoRoute === true, "Automation"),
-            textOption("attempts", "Attempts per rotation", String(o.attempts ?? 15), "Retries"),
-            toggleOption("rotateForever", "Rotate until it works", o.rotateForever === true, "Retries"),
-            toggleOption("autoResumeGoal", "Auto-resume goal", o.autoResumeGoal === true, "Retries"),
-            { title: "Back", value: "back" },
+            toggleOption("auto", "Auto-rotate", o.auto !== false, "Automation", "Rotate when the free limit is hit"),
+            toggleOption("autoRoute", "Auto route", o.autoRoute === true, "Automation", "Route each request automatically"),
+            textOption("attempts", "Attempts per rotation", String(o.attempts ?? 15), "Retries", "info", "Tries before giving up"),
+            toggleOption("rotateForever", "Rotate until it works", o.rotateForever === true, "Retries", "Keep trying until an exit works"),
+            toggleOption("autoResumeGoal", "Auto-resume goal", o.autoResumeGoal === true, "Retries", "Resume the goal after rotating"),
+            menuOption({ title: "Back", value: "back", description: "Return to settings" }),
           ],
         })
         if (!picked || picked === "back") return
@@ -394,28 +467,28 @@ export default Plugin.define({
       while (true) {
         const o = await loadOptions()
         if (!o) return
-        const picked = await context.ui.dialog.select<string>({
+        const picked = await selectMenu({
           title: "Infinite: WARP & hardening",
           placeholder: "Pick a setting to change",
           options: [
-            textOption("warpEngine", "WARP engine", o.warpEngine ?? "auto", "Engine"),
-            toggleOption("warpStable", "WARP stable mode", o.warpStable === true, "Engine"),
-            toggleOption("failClosed", "Fail closed", o.failClosed === true, "Safety"),
-            toggleOption("chainProxiesViaWarp", "Chain proxies via WARP", o.chainProxiesViaWarp === true, "Safety"),
-            { title: "Back", value: "back" },
+            textOption("warpEngine", "WARP engine", o.warpEngine ?? "auto", "Engine", "info", "Tunnel engine to use with WARP"),
+            toggleOption("warpStable", "WARP stable mode", o.warpStable === true, "Engine", "Prefer stable WARP endpoints"),
+            toggleOption("failClosed", "Fail closed", o.failClosed === true, "Safety", "Block traffic if every route fails"),
+            toggleOption("chainProxiesViaWarp", "Chain proxies via WARP", o.chainProxiesViaWarp === true, "Safety", "Send proxies through WARP"),
+            menuOption({ title: "Back", value: "back", description: "Return to settings" }),
           ],
         })
         if (!picked || picked === "back") return
 
         if (picked === "warpEngine") {
-          const engine = await context.ui.dialog.select<string>({
+          const engine = await selectMenu({
             title: "Infinite: WARP engine",
             placeholder: "Pick the WARP engine",
             current: o.warpEngine ?? "auto",
             options: [
-              menuOption({ title: "Auto", value: "auto", footer: "default", tone: "info" }),
-              menuOption({ title: "Built-in tunnel", value: "builtin", footer: "wireproxy", tone: "info" }),
-              menuOption({ title: "WARP client", value: "client", footer: "desktop app", tone: "info" }),
+              menuOption({ title: "Auto", value: "auto", description: "Pick the best engine", footer: "default", tone: "info" }),
+              menuOption({ title: "Built-in tunnel", value: "builtin", description: "Bundled wireproxy tunnel", footer: "wireproxy", tone: "info" }),
+              menuOption({ title: "WARP client", value: "client", description: "Use the desktop WARP app", footer: "desktop app", tone: "info" }),
             ],
           })
           if (engine) await setOptions({ warpEngine: engine })
@@ -448,16 +521,16 @@ export default Plugin.define({
         if (!o) return
         const proxies = countList(o.custom)
         const socks = countList(o.socks)
-        const picked = await context.ui.dialog.select<string>({
+        const picked = await selectMenu({
           title: "Infinite: proxies & routes",
           placeholder: "Pick a setting to change",
           options: [
-            textOption("country", "Exit country", o.country || "any", "Location", o.country ? "info" : "off"),
-            textOption("vpnLocations", "VPN locations", o.vpnLocations || "any", "Location", o.vpnLocations ? "info" : "off"),
-            textOption("custom", "Custom proxies", proxies ? `${proxies} listed` : "none", "Proxies", proxies ? "on" : "off"),
-            textOption("socks", "SOCKS5 servers", socks ? `${socks} listed` : "none", "Proxies", socks ? "on" : "off"),
-            textOption("rotateUrl", "Rotate URL", o.rotateUrl ? "set" : "none", "Proxies", o.rotateUrl ? "on" : "off"),
-            { title: "Back", value: "back" },
+            textOption("country", "Exit country", o.country || "any", "Location", o.country ? "info" : "off", "Preferred two-letter country code"),
+            textOption("vpnLocations", "VPN locations", o.vpnLocations || "any", "Location", o.vpnLocations ? "info" : "off", "Preferred VPN server locations"),
+            textOption("custom", "Custom proxies", proxies ? `${proxies} listed` : "none", "Proxies", proxies ? "on" : "off", "Your own HTTP/SOCKS proxy list"),
+            textOption("socks", "SOCKS5 servers", socks ? `${socks} listed` : "none", "Proxies", socks ? "on" : "off", "Your own SOCKS5 servers"),
+            textOption("rotateUrl", "Rotate URL", o.rotateUrl ? "set" : "none", "Proxies", o.rotateUrl ? "on" : "off", "Endpoint called to rotate the IP"),
+            menuOption({ title: "Back", value: "back", description: "Return to settings" }),
           ],
         })
         if (!picked || picked === "back") return
@@ -532,7 +605,7 @@ export default Plugin.define({
         const o = await loadOptions()
         if (!o) return
         const proxies = countList(o.custom) + countList(o.socks)
-        const picked = await context.ui.dialog.select<string>({
+        const picked = await selectMenu({
           title: "Infinite: settings",
           placeholder: "Pick a section",
           options: [
@@ -540,6 +613,7 @@ export default Plugin.define({
               title: "Rotation & retries",
               value: "rotation",
               category: "Connection",
+              description: "Auto-rotate, attempts, resume",
               footer: `${o.auto !== false ? "auto on" : "auto off"} · ${o.attempts ?? 15} tries`,
               tone: o.auto !== false ? "on" : "off",
             }),
@@ -547,6 +621,7 @@ export default Plugin.define({
               title: "WARP & hardening",
               value: "warp",
               category: "Connection",
+              description: "WARP engine and hardening",
               footer: o.warpEngine ?? "auto",
               tone: "info",
             }),
@@ -554,10 +629,11 @@ export default Plugin.define({
               title: "Proxies & routes",
               value: "routes",
               category: "Routing",
+              description: "Country, proxies and VPN",
               footer: `${o.country || "any"} · ${proxies ? `${proxies} proxies` : "no proxies"}`,
               tone: proxies ? "info" : "off",
             }),
-            { title: "Back", value: "back" },
+            menuOption({ title: "Back", value: "back", description: "Return to the main menu" }),
           ],
         })
         if (!picked || picked === "back") return
@@ -593,7 +669,7 @@ export default Plugin.define({
         }
         const [deepaiKeyLabel, deepaiKeyTone] = keyShort(status.deepaiKey, status.deepaiKeyVaulted)
         const [omniKeyLabel, omniKeyTone] = keyShort(status.omnirouteKey, status.omnirouteKeyVaulted)
-        const picked = await context.ui.dialog.select<string>({
+        const picked = await selectMenu({
           title: "Infinite: providers",
           placeholder: "Pick a provider action",
           options: [
@@ -601,6 +677,7 @@ export default Plugin.define({
               title: "DeepAI API key",
               value: "deepai",
               category: "Credentials",
+              description: "Set or replace the DeepAI key",
               footer: deepaiKeyLabel,
               tone: deepaiKeyTone,
             }),
@@ -608,6 +685,7 @@ export default Plugin.define({
               title: "OmniRoute URL",
               value: "omniurl",
               category: "Credentials",
+              description: "Gateway URL used for OmniRoute",
               footer: urlHost(status.omnirouteUrl),
               tone: status.omnirouteUrl ? "info" : "off",
             }),
@@ -615,6 +693,7 @@ export default Plugin.define({
               title: "OmniRoute API key",
               value: "omnikey",
               category: "Credentials",
+              description: "Set the OmniRoute key",
               footer: omniKeyLabel,
               tone: omniKeyTone,
             }),
@@ -622,6 +701,7 @@ export default Plugin.define({
               title: "DeepAI sign-in (browser)",
               value: "login",
               category: "Setup",
+              description: "DeepAI browser sign-in",
               footer: "browser",
               tone: "info",
             }),
@@ -629,6 +709,7 @@ export default Plugin.define({
               title: "Ensure provider config",
               value: "ensure",
               category: "Setup",
+              description: "Update opencode.json providers",
               footer: "opencode.json",
               tone: "info",
             }),
@@ -636,6 +717,7 @@ export default Plugin.define({
               title: "Refresh OmniRoute models",
               value: "refresh",
               category: "Setup",
+              description: "Refresh models from the URL",
               footer: status.omnirouteUrl ? "available" : "no URL",
               tone: status.omnirouteUrl ? "info" : "off",
             }),
@@ -643,10 +725,11 @@ export default Plugin.define({
               title: "Show full status",
               value: "status",
               category: "Setup",
+              description: "Show keys and vault state",
               footer: "details",
               tone: "info",
             }),
-            { title: "Back", value: "back" },
+            menuOption({ title: "Back", value: "back", description: "Return to the main menu" }),
           ],
         })
         if (!picked || picked === "back") return
@@ -794,15 +877,16 @@ export default Plugin.define({
         const saved = state.presets ?? []
         const bundled = state.bundled ?? []
         const chars = `${(state.content ?? "").length} chars`
-        const picked = await context.ui.dialog.select<string>({
+        const picked = await selectMenu({
           title: "Infinite: Auto JB",
           placeholder: "Pick an Auto JB action",
           options: [
-            toggleOption("toggle", "Auto JB", state.enabled === true, "Status"),
+            toggleOption("toggle", "Auto JB", state.enabled === true, "Status", "Inject text into AGENTS.md"),
             menuOption({
               title: "Choose preset…",
               value: "choose",
               category: "Presets",
+              description: "Apply a saved preset",
               footer: state.active ?? "default",
               tone: "info",
             }),
@@ -810,6 +894,7 @@ export default Plugin.define({
               title: "Save current as preset…",
               value: "save",
               category: "Presets",
+              description: "Save current text as preset",
               footer: `${saved.length}/${state.maxPresets ?? 20} saved`,
               tone: "info",
             }),
@@ -817,6 +902,7 @@ export default Plugin.define({
               title: "Delete saved preset…",
               value: "delete",
               category: "Presets",
+              description: "Delete a saved preset",
               footer: saved.length ? `${saved.length} saved` : "none",
               tone: saved.length ? "info" : "off",
             }),
@@ -824,6 +910,7 @@ export default Plugin.define({
               title: "Reset to default",
               value: "reset",
               category: "Presets",
+              description: "Return to default text",
               footer: state.default ? "repo default" : "empty",
               tone: "info",
             }),
@@ -831,6 +918,7 @@ export default Plugin.define({
               title: "View instructions",
               value: "view",
               category: "Instructions",
+              description: "Read the active Auto JB text",
               footer: chars,
               tone: "info",
             }),
@@ -838,10 +926,11 @@ export default Plugin.define({
               title: "Edit instructions…",
               value: "edit",
               category: "Instructions",
+              description: "Replace the active text",
               footer: chars,
               tone: "info",
             }),
-            { title: "Back", value: "back" },
+            menuOption({ title: "Back", value: "back", description: "Return to the main menu" }),
           ],
         })
         if (!picked || picked === "back") return
@@ -880,6 +969,7 @@ export default Plugin.define({
               title: "Default",
               value: "default",
               category: "Default",
+              description: "Built-in default instructions",
               footer: state.default ? `${state.default.length} chars` : "empty",
               tone: state.default ? "info" : "off",
             }),
@@ -888,6 +978,7 @@ export default Plugin.define({
                 title: p.name,
                 value: p.id,
                 category: "Bundled",
+                description: "Bundled preset",
                 footer: `${p.length ?? 0} chars`,
                 tone: "info",
               }),
@@ -897,13 +988,14 @@ export default Plugin.define({
                 title: p.name,
                 value: p.id,
                 category: "Saved",
+                description: "Your saved preset",
                 footer: `${p.length ?? 0} chars`,
                 tone: "info",
               }),
             ),
-            { title: "Back", value: BACK },
+            menuOption({ title: "Back", value: BACK, description: "Return to Auto JB" }),
           ]
-          const chosen = await context.ui.dialog.select<string>({
+          const chosen = await selectMenu({
             title: "Infinite: Auto JB preset",
             placeholder: "Pick a preset to apply",
             current: presetOptions.some((option) => option.value === state.active) ? state.active : undefined,
@@ -969,7 +1061,7 @@ export default Plugin.define({
             toast("infinite: no saved presets to delete")
             continue
           }
-          const id = await context.ui.dialog.select<string>({
+          const id = await selectMenu({
             title: "Infinite: delete Auto JB preset",
             placeholder: "Pick a saved preset to delete",
             options: [
@@ -978,11 +1070,12 @@ export default Plugin.define({
                   title: p.name,
                   value: p.id,
                   category: "Saved",
+                  description: "Delete this saved preset",
                   footer: `${p.length ?? 0} chars`,
                   tone: "info",
                 }),
               ),
-              { title: "Back", value: BACK },
+              menuOption({ title: "Back", value: BACK, description: "Keep all saved presets" }),
             ],
           })
           if (!id || id === BACK) continue
@@ -1013,11 +1106,119 @@ export default Plugin.define({
       }
     }
 
+    const openMainMenu = async () => {
+      while (true) {
+        const current = status()
+        const picked = await selectMenu({
+          title: "Infinite",
+          placeholder: "Pick an action",
+          options: [
+            menuOption({
+              title: "Status",
+              value: "status",
+              category: "Connection",
+              description: "Connection status and exit IP",
+              footer: current ? current.mode : "down",
+              tone: current ? "on" : "off",
+            }),
+            menuOption({
+              title: "New exit IP",
+              value: "new-ip",
+              category: "Connection",
+              description: "Rotate to a fresh exit IP",
+              footer: "rotate",
+              tone: "info",
+            }),
+            menuOption({
+              title: "Connection mode",
+              value: "mode",
+              category: "Connection",
+              description: "Pick Auto, WARP, Tor or direct",
+              footer: current?.mode ?? "pick",
+              tone: "info",
+            }),
+            menuOption({
+              title: "Fix connection",
+              value: "fix",
+              category: "Connection",
+              description: "Auto-connect to a working exit",
+              footer: "auto-connect",
+              tone: "info",
+            }),
+            menuOption({
+              title: "Check exit IP",
+              value: "check",
+              category: "Connection",
+              description: "Verify the current exit IP",
+              footer: "probe",
+              tone: "info",
+            }),
+            menuOption({
+              title: "Stop rotation",
+              value: "stop",
+              category: "Connection",
+              description: "Cancel an ongoing rotation",
+              footer: current?.rotating ? "rotating" : "idle",
+              tone: current?.rotating ? "warn" : "off",
+            }),
+            menuOption({
+              title: "Settings",
+              value: "settings",
+              category: "Settings",
+              description: "Rotate, WARP, proxies, routes",
+              footer: "configure",
+              tone: "info",
+            }),
+            menuOption({
+              title: "Providers",
+              value: "providers",
+              category: "Settings",
+              description: "DeepAI and OmniRoute setup",
+              footer: "keys & setup",
+              tone: "info",
+            }),
+            menuOption({
+              title: "Auto JB",
+              value: "agents",
+              category: "Settings",
+              description: "Text injected into AGENTS.md",
+              footer: "presets",
+              tone: "info",
+            }),
+          ],
+        })
+        if (!picked) return
+        if (picked === "settings") {
+          await openSettings()
+          continue
+        }
+        if (picked === "providers") {
+          await openProviders()
+          continue
+        }
+        if (picked === "agents") {
+          await openAutoJb()
+          continue
+        }
+        if (picked === "status") await showStatus()
+        else if (picked === "new-ip") await rotate()
+        else if (picked === "mode") await pickMode()
+        else if (picked === "fix") await runSlash("fix")
+        else if (picked === "check") await runSlash("check")
+        else if (picked === "stop") await runSlash("stop")
+        return
+      }
+    }
+
     const runSlash = async (raw?: string) => {
       try {
         const words = (raw ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean)
-        const arg = words[0] || "status"
+        const arg = words[0]
         const rest = words[1]
+        if (!arg) {
+          await openMainMenu()
+          return
+        }
         switch (arg) {
           case "status":
             await showStatus()
@@ -1047,6 +1248,17 @@ export default Plugin.define({
             toast(
               res ? `infinite: ${res.message ?? "rotation stopped"}` : "infinite: sidecar did not answer",
               res ? "info" : "error",
+            )
+            await poll()
+            break
+          }
+          case "stop-forever": {
+            const res = await post<{ ok?: boolean; message?: string }>("/stop-forever", 10_000)
+            toast(
+              res
+                ? `infinite: ${res.ok === false ? res.message ?? "stop failed" : res.message ?? "continuous rotation stopped"}`
+                : "infinite: sidecar did not answer",
+              res?.ok === false ? "error" : "info",
             )
             await poll()
             break
@@ -1159,6 +1371,35 @@ export default Plugin.define({
             await context.ui.dialog.alert({ title: "Infinite diagnostics", message: text })
             break
           }
+          case "tokens":
+          case "token":
+          case "dashboard": {
+            const route = arg === "dashboard" ? "/dashboard" : "/tokens"
+            const res = await request<Record<string, unknown>>(route, undefined, 15_000)
+            if (!res || res.ok === false) {
+              const message = res && typeof res.message === "string" ? res.message : "Token stats unavailable."
+              await context.ui.dialog.alert({ title: "Infinite tokens", message })
+              break
+            }
+            await context.ui.dialog.alert({
+              title: arg === "dashboard" ? "Infinite dashboard" : "Infinite tokens",
+              message: tokensText(res),
+            })
+            break
+          }
+          case "export": {
+            const res = await request<Record<string, unknown>>("/export", undefined, 15_000)
+            if (!res || res.ok === false) {
+              const message = res && typeof res.message === "string" ? res.message : "Export unavailable."
+              await context.ui.dialog.alert({ title: "Infinite export", message })
+              break
+            }
+            await context.ui.dialog.alert({
+              title: "Infinite export",
+              message: truncate(JSON.stringify(res, null, 2), 8000),
+            })
+            break
+          }
           case "agents": {
             if (rest === "on" || rest === "off") {
               const res = await post<{ ok?: boolean; state?: { enabled?: boolean; active?: string }; message?: string }>(
@@ -1194,18 +1435,16 @@ export default Plugin.define({
         {
           id: "opencode.infinite.status",
           title: "Infinite: status",
-          description: "Show connection status and exit IP",
+          description: "Connection status and exit IP",
           group: "Infinite",
-          slash: { name: "infinite-status" },
           palette: true,
           run: () => showStatus(),
         },
         {
           id: "opencode.infinite.new-ip",
           title: "Infinite: new exit IP",
-          description: "Rotate the tunnel to a fresh exit IP",
+          description: "Rotate to a fresh exit IP",
           group: "Infinite",
-          slash: { name: "infinite-new-ip", aliases: ["infinite-rotate"] },
           palette: true,
           run: () => rotate(),
         },
@@ -1214,7 +1453,6 @@ export default Plugin.define({
           title: "Infinite: connection mode",
           description: "Pick WARP, Tor, direct or another route",
           group: "Infinite",
-          slash: { name: "infinite-mode" },
           palette: true,
           run: () => pickMode(),
         },
@@ -1223,14 +1461,13 @@ export default Plugin.define({
           title: "Infinite: settings",
           description: "Rotation, WARP hardening, proxies and routes",
           group: "Infinite",
-          slash: { name: "infinite-settings", aliases: ["infinite-options", "infinite-config"] },
           palette: true,
           run: () => openSettings(),
         },
         {
           id: "opencode.infinite.menu",
-          title: "Infinite: command",
-          description: "status | new-ip | mode | fix | stop | check | auto | off | forget | diagnostics | agents",
+          title: "Infinite: menu and commands",
+          description: "Open the main menu, or pass status, new-ip, mode, fix, stop, tokens, dashboard, export and more",
           group: "Infinite",
           slash: { name: "infinite", arguments: true },
           run: (input?: string) => runSlash(input),
@@ -1240,7 +1477,6 @@ export default Plugin.define({
           title: "Infinite: history",
           description: "Recent exit changes and their results",
           group: "Infinite",
-          slash: { name: "infinite-history", aliases: ["infinite-log"] },
           palette: true,
           run: () => runSlash("history"),
         },
@@ -1249,7 +1485,6 @@ export default Plugin.define({
           title: "Infinite: providers",
           description: "DeepAI and OmniRoute keys and configuration",
           group: "Infinite",
-          slash: { name: "infinite-providers", aliases: ["infinite-keys"] },
           palette: true,
           run: () => openProviders(),
         },
@@ -1258,16 +1493,14 @@ export default Plugin.define({
           title: "Infinite: Auto JB",
           description: "Presets and instructions injected into AGENTS.md",
           group: "Infinite",
-          slash: { name: "infinite-auto-jb", aliases: ["infinite-jb"] },
           palette: true,
           run: () => openAutoJb(),
         },
         {
           id: "opencode.infinite.fix",
           title: "Infinite: fix connection",
-          description: "Run auto-connect and pick a working exit",
+          description: "Auto-connect to a working exit",
           group: "Infinite",
-          slash: { name: "infinite-fix", aliases: ["infinite-connect"] },
           palette: true,
           run: () => runSlash("fix"),
         },
@@ -1276,7 +1509,6 @@ export default Plugin.define({
           title: "Infinite: check exit IP",
           description: "Check the current exit IP",
           group: "Infinite",
-          slash: { name: "infinite-check" },
           palette: true,
           run: () => runSlash("check"),
         },
@@ -1285,7 +1517,6 @@ export default Plugin.define({
           title: "Infinite: stop rotation",
           description: "Cancel an ongoing rotation",
           group: "Infinite",
-          slash: { name: "infinite-stop", aliases: ["infinite-cancel"] },
           palette: true,
           run: () => runSlash("stop"),
         },
@@ -1294,7 +1525,6 @@ export default Plugin.define({
           title: "Infinite: force unlock",
           description: "Clear the rotation lock",
           group: "Infinite",
-          slash: { name: "infinite-force-unlock" },
           palette: true,
           run: () => runSlash("force-unlock"),
         },
@@ -1303,7 +1533,6 @@ export default Plugin.define({
           title: "Infinite: lock holder",
           description: "Show which process holds the rotation lock",
           group: "Infinite",
-          slash: { name: "infinite-lock-holder" },
           palette: true,
           run: () => runSlash("lock-holder"),
         },
@@ -1312,7 +1541,6 @@ export default Plugin.define({
           title: "Infinite: auto route",
           description: "Toggle automatic route selection",
           group: "Infinite",
-          slash: { name: "infinite-auto-route" },
           palette: true,
           run: () => runSlash("auto-route"),
         },
@@ -1321,7 +1549,6 @@ export default Plugin.define({
           title: "Infinite: forget used exits",
           description: "Clear the list of burned exits",
           group: "Infinite",
-          slash: { name: "infinite-forget", aliases: ["infinite-clear-burned"] },
           palette: true,
           run: () => runSlash("forget"),
         },
@@ -1330,7 +1557,6 @@ export default Plugin.define({
           title: "Infinite: diagnostics",
           description: "Show sidecar diagnostics",
           group: "Infinite",
-          slash: { name: "infinite-diagnostics", aliases: ["infinite-diag"] },
           palette: true,
           run: () => runSlash("diagnostics"),
         },
