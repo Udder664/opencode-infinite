@@ -80,18 +80,18 @@ type Status = {
   options?: Options
 }
 
-const MODES: { id: string; label: string; hint: string }[] = [
-  { id: "AUTO", label: "Auto", hint: "WARP, proxies and Tor in order" },
-  { id: "WARP", label: "WARP", hint: "Cloudflare WARP tunnel" },
-  { id: "TOR", label: "Tor", hint: "Tor network" },
-  { id: "PROXY", label: "Proxy", hint: "Your proxy list or the free list" },
-  { id: "SOCKS", label: "SOCKS5", hint: "Your SOCKS5 servers" },
-  { id: "MULLVAD", label: "Mullvad", hint: "Mullvad app switcher" },
-  { id: "WINDSCRIBE", label: "Windscribe", hint: "Windscribe app switcher" },
-  { id: "PSIPHON", label: "Psiphon", hint: "Psiphon network" },
-  { id: "LANTERN", label: "Lantern", hint: "Lantern network" },
-  { id: "URNETWORK", label: "URnetwork", hint: "Residential exits" },
-  { id: "NONE", label: "None", hint: "Direct connection" },
+const MODES: { id: string; label: string; category: string; footer: string; tone: "on" | "off" | "info" | "warn" }[] = [
+  { id: "AUTO", label: "Auto", category: "Automatic", footer: "recommended", tone: "on" },
+  { id: "WARP", label: "WARP", category: "Tunnels", footer: "built-in", tone: "on" },
+  { id: "TOR", label: "Tor", category: "Tunnels", footer: "built-in", tone: "on" },
+  { id: "PROXY", label: "Proxy", category: "Proxies", footer: "proxy list", tone: "info" },
+  { id: "SOCKS", label: "SOCKS5", category: "Proxies", footer: "socks list", tone: "info" },
+  { id: "MULLVAD", label: "Mullvad", category: "App switchers", footer: "app", tone: "info" },
+  { id: "WINDSCRIBE", label: "Windscribe", category: "App switchers", footer: "app", tone: "info" },
+  { id: "PSIPHON", label: "Psiphon", category: "Networks", footer: "client", tone: "info" },
+  { id: "LANTERN", label: "Lantern", category: "Networks", footer: "client", tone: "info" },
+  { id: "URNETWORK", label: "URnetwork", category: "Networks", footer: "client", tone: "info" },
+  { id: "NONE", label: "None", category: "Direct", footer: "no tunnel", tone: "off" },
 ]
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -210,7 +210,9 @@ export default Plugin.define({
         title: "Infinite: connection mode",
         placeholder: "Pick a connection mode",
         current,
-        options: MODES.map((m) => ({ title: m.label, value: m.id, description: m.hint })),
+        options: MODES.map((m) =>
+          menuOption({ title: m.label, value: m.id, category: m.category, footer: m.footer, tone: m.tone }),
+        ),
       })
       if (!picked) return
       const res = await post<{ ok?: boolean; mode?: string; ip?: string; message?: string }>(
@@ -282,108 +284,73 @@ export default Plugin.define({
     }
 
     const onOff = (value: boolean) => (value ? "on" : "off")
+    type Tone = "on" | "off" | "info" | "warn"
+    const toneColor = (tone: Tone) => {
+      if (tone === "on") return context.theme.text.feedback.success.base
+      if (tone === "off") return context.theme.text.muted
+      if (tone === "warn") return context.theme.text.feedback.warning.base
+      return context.theme.hue.accent[300]
+    }
+    type MenuOption = {
+      title: string
+      value: string
+      description?: string
+      footer?: string
+      category?: string
+      disabled?: boolean
+    }
+    const clip = (text: string, max = 24) => (text.length > max ? `${text.slice(0, max - 1)}…` : text)
+    // OpenCode's DialogSelect draws footerColor; the plugin type omits it, so keep it hidden from TS.
+    const menuOption = (option: MenuOption & { tone?: Tone }): MenuOption => {
+      const { tone, ...rest } = option
+      return {
+        ...rest,
+        ...(rest.footer ? { footer: clip(rest.footer) } : {}),
+        ...(tone ? { footerColor: toneColor(tone) } : {}),
+      } as MenuOption
+    }
+    const toggleOption = (key: string, title: string, value: boolean, category?: string) =>
+      menuOption({ title, value: key, category, footer: onOff(value), tone: value ? "on" : "off" })
+    const textOption = (key: string, title: string, value: string, category?: string, tone: Tone = "info") =>
+      menuOption({ title, value: key, category, footer: value, tone })
+    const countList = (value?: string) => (value ? value.split(/[\s,;]+/).filter(Boolean).length : 0)
+    const keyShort = (has?: boolean, vaulted?: boolean): [string, Tone] =>
+      vaulted ? ["in vault", "on"] : has ? ["in config", "warn"] : ["not set", "off"]
+    const urlHost = (url?: string) => {
+      if (!url) return "not set"
+      try {
+        return new URL(url).host || url
+      } catch {
+        return url
+      }
+    }
 
-    const openSettings = async () => {
+    const loadOptions = async () => {
+      const current = await request<Options & { ok?: boolean }>("/options")
+      if (!current || current.ok === false) {
+        toast("infinite: sidecar did not answer", "error")
+        return null
+      }
+      return current
+    }
+
+    const editRotationSettings = async () => {
       while (true) {
-        const current = await request<Options & { ok?: boolean }>("/options")
-        if (!current || current.ok === false) {
-          toast("infinite: sidecar did not answer", "error")
-          return
-        }
-        const o = current
+        const o = await loadOptions()
+        if (!o) return
         const picked = await context.ui.dialog.select<string>({
-          title: "Infinite: settings",
+          title: "Infinite: rotation & retries",
           placeholder: "Pick a setting to change",
           options: [
-            {
-              title: `Auto-rotate: ${onOff(o.auto !== false)}`,
-              value: "auto",
-              description: "Rotate the exit IP and retry when the free limit is reached",
-            },
-            {
-              title: `Auto route: ${onOff(o.autoRoute === true)}`,
-              value: "autoRoute",
-              description: "Switch to another route automatically when the current one fails",
-            },
-            {
-              title: `Attempts per rotation: ${o.attempts ?? 15}`,
-              value: "attempts",
-              description: "How many exit changes to try before giving up (15–50)",
-            },
-            {
-              title: `Rotate until it works: ${onOff(o.rotateForever === true)}`,
-              value: "rotateForever",
-              description: "Keep rotating instead of stopping after the attempt limit",
-            },
-            {
-              title: `Auto-resume goal: ${onOff(o.autoResumeGoal === true)}`,
-              value: "autoResumeGoal",
-              description: "Resume the interrupted goal after a successful rotation",
-            },
-            {
-              title: `WARP engine: ${o.warpEngine ?? "auto"}`,
-              value: "warpEngine",
-              description: "Auto, built-in wireproxy tunnel or the WARP client",
-            },
-            {
-              title: `WARP stable mode: ${onOff(o.warpStable === true)}`,
-              value: "warpStable",
-              description: "Extra WARP hardening; off keeps the default behaviour",
-            },
-            {
-              title: `Fail closed: ${onOff(o.failClosed === true)}`,
-              value: "failClosed",
-              description: "Never fall back to a direct connection when routes fail",
-            },
-            {
-              title: `Chain proxies via WARP: ${onOff(o.chainProxiesViaWarp === true)}`,
-              value: "chainProxiesViaWarp",
-              description: "Send proxy traffic through the WARP tunnel",
-            },
-            {
-              title: `Country: ${o.country || "(any)"}`,
-              value: "country",
-              description: "Two-letter country code for exit selection",
-            },
-            {
-              title: `Custom proxies: ${o.custom ? `${o.custom.split(/\s+/).filter(Boolean).length} listed` : "(none)"}`,
-              value: "custom",
-              description: "Your proxy URLs, separated by spaces or commas",
-            },
-            {
-              title: `SOCKS5 servers: ${o.socks ? `${o.socks.split(/\s+/).filter(Boolean).length} listed` : "(none)"}`,
-              value: "socks",
-              description: "Your SOCKS5 servers, separated by spaces or commas",
-            },
-            {
-              title: `Rotate URL: ${o.rotateUrl || "(none)"}`,
-              value: "rotateUrl",
-              description: "HTTP(S) endpoint that changes the exit IP",
-            },
-            {
-              title: `VPN locations: ${o.vpnLocations || "(any)"}`,
-              value: "vpnLocations",
-              description: "Preferred VPN locations, separated by commas or spaces",
-            },
-            { title: "Back", value: "back", description: "Close settings" },
+            toggleOption("auto", "Auto-rotate", o.auto !== false, "Automation"),
+            toggleOption("autoRoute", "Auto route", o.autoRoute === true, "Automation"),
+            textOption("attempts", "Attempts per rotation", String(o.attempts ?? 15), "Retries"),
+            toggleOption("rotateForever", "Rotate until it works", o.rotateForever === true, "Retries"),
+            toggleOption("autoResumeGoal", "Auto-resume goal", o.autoResumeGoal === true, "Retries"),
+            { title: "Back", value: "back" },
           ],
         })
         if (!picked || picked === "back") return
-
-        if (picked === "warpEngine") {
-          const engine = await context.ui.dialog.select<string>({
-            title: "Infinite: WARP engine",
-            placeholder: "Pick the WARP engine",
-            current: o.warpEngine ?? "auto",
-            options: [
-              { title: "Auto", value: "auto", description: "Built-in tunnel when available, else the WARP client" },
-              { title: "Built-in tunnel", value: "builtin", description: "wireproxy direct tunnel, no Cloudflare app" },
-              { title: "WARP client", value: "client", description: "Cloudflare WARP desktop app" },
-            ],
-          })
-          if (engine) await setOptions({ warpEngine: engine })
-          continue
-        }
 
         if (picked === "attempts") {
           const raw = await context.ui.dialog.prompt({
@@ -402,10 +369,103 @@ export default Plugin.define({
           continue
         }
 
+        if (picked === "auto" && o.auto !== false) {
+          const off = await context.ui.dialog.confirm({
+            title: "Infinite: auto-rotate",
+            message: "Turn auto-rotate off? The plugin will stop rotating and retrying when the free limit is reached.",
+            label: { confirm: "Turn off", cancel: "Keep on" },
+          })
+          if (off !== true) continue
+          await setOptions({ auto: false })
+          continue
+        }
+
+        const toggles: Record<string, boolean> = {
+          auto: o.auto !== false,
+          autoRoute: o.autoRoute === true,
+          rotateForever: o.rotateForever === true,
+          autoResumeGoal: o.autoResumeGoal === true,
+        }
+        if (picked in toggles) await setOptions({ [picked]: !toggles[picked] })
+      }
+    }
+
+    const editWarpSettings = async () => {
+      while (true) {
+        const o = await loadOptions()
+        if (!o) return
+        const picked = await context.ui.dialog.select<string>({
+          title: "Infinite: WARP & hardening",
+          placeholder: "Pick a setting to change",
+          options: [
+            textOption("warpEngine", "WARP engine", o.warpEngine ?? "auto", "Engine"),
+            toggleOption("warpStable", "WARP stable mode", o.warpStable === true, "Engine"),
+            toggleOption("failClosed", "Fail closed", o.failClosed === true, "Safety"),
+            toggleOption("chainProxiesViaWarp", "Chain proxies via WARP", o.chainProxiesViaWarp === true, "Safety"),
+            { title: "Back", value: "back" },
+          ],
+        })
+        if (!picked || picked === "back") return
+
+        if (picked === "warpEngine") {
+          const engine = await context.ui.dialog.select<string>({
+            title: "Infinite: WARP engine",
+            placeholder: "Pick the WARP engine",
+            current: o.warpEngine ?? "auto",
+            options: [
+              menuOption({ title: "Auto", value: "auto", footer: "default", tone: "info" }),
+              menuOption({ title: "Built-in tunnel", value: "builtin", footer: "wireproxy", tone: "info" }),
+              menuOption({ title: "WARP client", value: "client", footer: "desktop app", tone: "info" }),
+            ],
+          })
+          if (engine) await setOptions({ warpEngine: engine })
+          continue
+        }
+
+        if (picked === "failClosed" && o.failClosed !== true) {
+          const ok = await context.ui.dialog.confirm({
+            title: "Infinite: fail closed",
+            message: "With fail closed on, traffic is blocked instead of using a direct connection when every route fails. Continue?",
+            label: { confirm: "Turn on", cancel: "Cancel" },
+          })
+          if (ok !== true) continue
+          await setOptions({ failClosed: true })
+          continue
+        }
+
+        const toggles: Record<string, boolean> = {
+          warpStable: o.warpStable === true,
+          failClosed: o.failClosed === true,
+          chainProxiesViaWarp: o.chainProxiesViaWarp === true,
+        }
+        if (picked in toggles) await setOptions({ [picked]: !toggles[picked] })
+      }
+    }
+
+    const editRouteSettings = async () => {
+      while (true) {
+        const o = await loadOptions()
+        if (!o) return
+        const proxies = countList(o.custom)
+        const socks = countList(o.socks)
+        const picked = await context.ui.dialog.select<string>({
+          title: "Infinite: proxies & routes",
+          placeholder: "Pick a setting to change",
+          options: [
+            textOption("country", "Exit country", o.country || "any", "Location", o.country ? "info" : "off"),
+            textOption("vpnLocations", "VPN locations", o.vpnLocations || "any", "Location", o.vpnLocations ? "info" : "off"),
+            textOption("custom", "Custom proxies", proxies ? `${proxies} listed` : "none", "Proxies", proxies ? "on" : "off"),
+            textOption("socks", "SOCKS5 servers", socks ? `${socks} listed` : "none", "Proxies", socks ? "on" : "off"),
+            textOption("rotateUrl", "Rotate URL", o.rotateUrl ? "set" : "none", "Proxies", o.rotateUrl ? "on" : "off"),
+            { title: "Back", value: "back" },
+          ],
+        })
+        if (!picked || picked === "back") return
+
         if (picked === "country") {
           const raw = await context.ui.dialog.prompt({
             title: "Infinite: exit country",
-            description: "Two-letter country code (for example US). Leave empty for any country.",
+            description: "Two-letter country code, or empty for any.",
             placeholder: "US",
             value: o.country ?? "",
           })
@@ -422,7 +482,7 @@ export default Plugin.define({
         if (picked === "rotateUrl") {
           const raw = await context.ui.dialog.prompt({
             title: "Infinite: rotate URL",
-            description: "HTTP(S) endpoint that changes the exit IP. Leave empty to disable.",
+            description: "HTTP(S) rotate endpoint. Empty disables it.",
             placeholder: "https://example.com/rotate",
             value: o.rotateUrl ?? "",
           })
@@ -442,64 +502,71 @@ export default Plugin.define({
         }
 
         if (picked === "custom" || picked === "socks") {
-          const socks = picked === "socks"
+          const isSocks = picked === "socks"
           const raw = await context.ui.dialog.prompt({
-            title: socks ? "Infinite: SOCKS5 servers" : "Infinite: custom proxies",
-            description: socks
-              ? "socks5://[user:pass@]host:port entries separated by spaces or commas. Leave empty to clear."
-              : "HTTP/SOCKS proxy URLs separated by spaces or commas. Leave empty to clear.",
-            value: (socks ? o.socks : o.custom) ?? "",
+            title: isSocks ? "Infinite: SOCKS5 servers" : "Infinite: custom proxies",
+            description: isSocks
+              ? "SOCKS5 URLs separated by spaces or commas. Empty clears."
+              : "Proxy URLs separated by spaces or commas. Empty clears.",
+            value: (isSocks ? o.socks : o.custom) ?? "",
           })
           if (raw === undefined) continue
-          await setOptions(socks ? { socks: raw.trim() } : { custom: raw.trim() })
+          await setOptions(isSocks ? { socks: raw.trim() } : { custom: raw.trim() })
           continue
         }
 
         if (picked === "vpnLocations") {
           const raw = await context.ui.dialog.prompt({
             title: "Infinite: VPN locations",
-            description: "Preferred locations separated by commas or spaces. Leave empty for any.",
+            description: "Locations separated by commas or spaces. Empty for any.",
             value: o.vpnLocations ?? "",
           })
           if (raw === undefined) continue
           await setOptions({ vpnLocations: raw.trim() })
-          continue
-        }
-
-        if (picked === "auto" && o.auto !== false) {
-          const off = await context.ui.dialog.confirm({
-            title: "Infinite: auto-rotate",
-            message: "Turn auto-rotate off? The plugin will stop rotating and retrying when the free limit is reached.",
-            label: { confirm: "Turn off", cancel: "Keep on" },
-          })
-          if (off !== true) continue
-          await setOptions({ auto: false })
-          continue
-        }
-
-        const toggles: Record<string, boolean | undefined> = {
-          auto: o.auto !== false,
-          autoRoute: o.autoRoute === true,
-          rotateForever: o.rotateForever === true,
-          autoResumeGoal: o.autoResumeGoal === true,
-          warpStable: o.warpStable === true,
-          failClosed: o.failClosed === true,
-          chainProxiesViaWarp: o.chainProxiesViaWarp === true,
-        }
-        if (picked in toggles) {
-          const next = !toggles[picked]
-          if (picked === "failClosed" && next) {
-            const ok = await context.ui.dialog.confirm({
-              title: "Infinite: fail closed",
-              message: "With fail closed on, traffic is blocked instead of using a direct connection when every route fails. Continue?",
-              label: { confirm: "Turn on", cancel: "Cancel" },
-            })
-            if (ok !== true) continue
-          }
-          await setOptions({ [picked]: next })
         }
       }
     }
+
+    const openSettings = async () => {
+      while (true) {
+        const o = await loadOptions()
+        if (!o) return
+        const proxies = countList(o.custom) + countList(o.socks)
+        const picked = await context.ui.dialog.select<string>({
+          title: "Infinite: settings",
+          placeholder: "Pick a section",
+          options: [
+            menuOption({
+              title: "Rotation & retries",
+              value: "rotation",
+              category: "Connection",
+              footer: `${o.auto !== false ? "auto on" : "auto off"} · ${o.attempts ?? 15} tries`,
+              tone: o.auto !== false ? "on" : "off",
+            }),
+            menuOption({
+              title: "WARP & hardening",
+              value: "warp",
+              category: "Connection",
+              footer: o.warpEngine ?? "auto",
+              tone: "info",
+            }),
+            menuOption({
+              title: "Proxies & routes",
+              value: "routes",
+              category: "Routing",
+              footer: `${o.country || "any"} · ${proxies ? `${proxies} proxies` : "no proxies"}`,
+              tone: proxies ? "info" : "off",
+            }),
+            { title: "Back", value: "back" },
+          ],
+        })
+        if (!picked || picked === "back") return
+        if (picked === "rotation") await editRotationSettings()
+        else if (picked === "warp") await editWarpSettings()
+        else if (picked === "routes") await editRouteSettings()
+      }
+    }
+
 
     const keyState = (has: boolean | undefined, vaulted: boolean | undefined) =>
       vaulted ? "key in OS vault" : has ? "key in config (migrates on next save)" : "no key"
@@ -524,42 +591,62 @@ export default Plugin.define({
           })
           return
         }
+        const [deepaiKeyLabel, deepaiKeyTone] = keyShort(status.deepaiKey, status.deepaiKeyVaulted)
+        const [omniKeyLabel, omniKeyTone] = keyShort(status.omnirouteKey, status.omnirouteKeyVaulted)
         const picked = await context.ui.dialog.select<string>({
           title: "Infinite: providers",
           placeholder: "Pick a provider action",
           options: [
-            { title: "Show status", value: "status", description: `${status.deepaiKey ? "DeepAI key saved" : "DeepAI has no key"} · ${status.omnirouteUrl ? `OmniRoute: ${status.omnirouteUrl}` : "OmniRoute has no URL"}` },
-            {
-              title: "Save DeepAI API key…",
+            menuOption({
+              title: "DeepAI API key",
               value: "deepai",
-              description: status.deepaiKey ? "A key is already saved; enter a new one to replace it" : "Stored in the OS credential vault",
-            },
-            {
-              title: "Set OmniRoute URL…",
+              category: "Credentials",
+              footer: deepaiKeyLabel,
+              tone: deepaiKeyTone,
+            }),
+            menuOption({
+              title: "OmniRoute URL",
               value: "omniurl",
-              description: status.omnirouteUrl ? `Current: ${status.omnirouteUrl}` : "Gateway base URL (http/https)",
-            },
-            {
-              title: "Save OmniRoute API key…",
+              category: "Credentials",
+              footer: urlHost(status.omnirouteUrl),
+              tone: status.omnirouteUrl ? "info" : "off",
+            }),
+            menuOption({
+              title: "OmniRoute API key",
               value: "omnikey",
-              description: status.omnirouteKey ? "A key is already saved; enter a new one to replace it" : "Stored in the OS credential vault",
-            },
-            {
-              title: "Refresh OmniRoute models",
-              value: "refresh",
-              description: "Re-read the model list from the configured gateway",
-            },
-            {
-              title: "DeepAI sign-in (browser)…",
+              category: "Credentials",
+              footer: omniKeyLabel,
+              tone: omniKeyTone,
+            }),
+            menuOption({
+              title: "DeepAI sign-in (browser)",
               value: "login",
-              description: "Open the DeepAI sign-in page and store the returned key",
-            },
-            {
+              category: "Setup",
+              footer: "browser",
+              tone: "info",
+            }),
+            menuOption({
               title: "Ensure provider config",
               value: "ensure",
-              description: "Add missing provider entries to opencode.json",
-            },
-            { title: "Back", value: "back", description: "Close providers" },
+              category: "Setup",
+              footer: "opencode.json",
+              tone: "info",
+            }),
+            menuOption({
+              title: "Refresh OmniRoute models",
+              value: "refresh",
+              category: "Setup",
+              footer: status.omnirouteUrl ? "available" : "no URL",
+              tone: status.omnirouteUrl ? "info" : "off",
+            }),
+            menuOption({
+              title: "Show full status",
+              value: "status",
+              category: "Setup",
+              footer: "details",
+              tone: "info",
+            }),
+            { title: "Back", value: "back" },
           ],
         })
         if (!picked || picked === "back") return
@@ -706,47 +793,55 @@ export default Plugin.define({
         if (!state) return
         const saved = state.presets ?? []
         const bundled = state.bundled ?? []
+        const chars = `${(state.content ?? "").length} chars`
         const picked = await context.ui.dialog.select<string>({
-          title: `Infinite: Auto JB (${state.enabled ? "on" : "off"} · ${state.active ?? "default"})`,
+          title: "Infinite: Auto JB",
           placeholder: "Pick an Auto JB action",
           options: [
-            {
-              title: `Turn Auto JB ${state.enabled ? "off" : "on"}`,
-              value: "toggle",
-              description: "Injected instructions take priority over the workspace AGENTS.md",
-            },
-            {
+            toggleOption("toggle", "Auto JB", state.enabled === true, "Status"),
+            menuOption({
               title: "Choose preset…",
               value: "choose",
-              description: `Active: ${state.active ?? "default"} · ${saved.length} saved, ${bundled.length} bundled`,
-            },
-            {
-              title: "View current instructions",
-              value: "view",
-              description: `${(state.content ?? "").length} characters`,
-            },
-            {
-              title: "Edit instructions…",
-              value: "edit",
-              description: "Replace the active instruction text (multiline editor)",
-            },
-            {
+              category: "Presets",
+              footer: state.active ?? "default",
+              tone: "info",
+            }),
+            menuOption({
               title: "Save current as preset…",
               value: "save",
-              description: `${saved.length}/${state.maxPresets ?? 20} saved presets; an existing name is replaced`,
-            },
-            {
+              category: "Presets",
+              footer: `${saved.length}/${state.maxPresets ?? 20} saved`,
+              tone: "info",
+            }),
+            menuOption({
               title: "Delete saved preset…",
               value: "delete",
-              description: saved.length ? "Remove one of your saved presets" : "No saved presets",
-              disabled: saved.length === 0,
-            },
-            {
+              category: "Presets",
+              footer: saved.length ? `${saved.length} saved` : "none",
+              tone: saved.length ? "info" : "off",
+            }),
+            menuOption({
               title: "Reset to default",
               value: "reset",
-              description: state.default ? "Restore the repository's default instructions" : "Clear custom instructions",
-            },
-            { title: "Back", value: "back", description: "Close Auto JB" },
+              category: "Presets",
+              footer: state.default ? "repo default" : "empty",
+              tone: "info",
+            }),
+            menuOption({
+              title: "View instructions",
+              value: "view",
+              category: "Instructions",
+              footer: chars,
+              tone: "info",
+            }),
+            menuOption({
+              title: "Edit instructions…",
+              value: "edit",
+              category: "Instructions",
+              footer: chars,
+              tone: "info",
+            }),
+            { title: "Back", value: "back" },
           ],
         })
         if (!picked || picked === "back") return
@@ -770,7 +865,7 @@ export default Plugin.define({
         if (picked === "edit") {
           const text = await context.ui.dialog.prompt({
             title: "Infinite: Auto JB instructions",
-            description: `Up to ${state.max ?? 750_000} characters. Shortcuts, presets and the local folder (${state.localFolder ?? "custom"}) are on the Auto JB menu.`,
+            description: `Up to ${state.max ?? 750_000} characters. Replaces the active instructions.`,
             value: state.content ?? "",
           })
           if (text === undefined) continue
@@ -781,21 +876,31 @@ export default Plugin.define({
 
         if (picked === "choose") {
           const presetOptions = [
-            {
+            menuOption({
               title: "Default",
               value: "default",
-              description: state.default ? `Repository default · ${state.default.length} chars` : "Empty instructions",
-            },
-            ...bundled.map((p) => ({
-              title: p.name,
-              value: p.id,
-              description: `bundled read-only · ${p.length ?? 0} chars`,
-            })),
-            ...saved.map((p) => ({
-              title: p.name,
-              value: p.id,
-              description: `saved · ${p.length ?? 0} chars`,
-            })),
+              category: "Default",
+              footer: state.default ? `${state.default.length} chars` : "empty",
+              tone: state.default ? "info" : "off",
+            }),
+            ...bundled.map((p) =>
+              menuOption({
+                title: p.name,
+                value: p.id,
+                category: "Bundled",
+                footer: `${p.length ?? 0} chars`,
+                tone: "info",
+              }),
+            ),
+            ...saved.map((p) =>
+              menuOption({
+                title: p.name,
+                value: p.id,
+                category: "Saved",
+                footer: `${p.length ?? 0} chars`,
+                tone: "info",
+              }),
+            ),
             { title: "Back", value: BACK },
           ]
           const chosen = await context.ui.dialog.select<string>({
@@ -868,11 +973,15 @@ export default Plugin.define({
             title: "Infinite: delete Auto JB preset",
             placeholder: "Pick a saved preset to delete",
             options: [
-              ...saved.map((p) => ({
-                title: p.name,
-                value: p.id,
-                description: `saved · ${p.length ?? 0} chars`,
-              })),
+              ...saved.map((p) =>
+                menuOption({
+                  title: p.name,
+                  value: p.id,
+                  category: "Saved",
+                  footer: `${p.length ?? 0} chars`,
+                  tone: "info",
+                }),
+              ),
               { title: "Back", value: BACK },
             ],
           })
@@ -1085,6 +1194,7 @@ export default Plugin.define({
         {
           id: "opencode.infinite.status",
           title: "Infinite: status",
+          description: "Show connection status and exit IP",
           group: "Infinite",
           slash: { name: "infinite-status" },
           palette: true,
@@ -1092,69 +1202,137 @@ export default Plugin.define({
         },
         {
           id: "opencode.infinite.new-ip",
-          title: "Infinite: change exit IP now",
+          title: "Infinite: new exit IP",
+          description: "Rotate the tunnel to a fresh exit IP",
           group: "Infinite",
-          slash: { name: "infinite-new-ip" },
+          slash: { name: "infinite-new-ip", aliases: ["infinite-rotate"] },
           palette: true,
           run: () => rotate(),
         },
         {
           id: "opencode.infinite.mode",
-          title: "Infinite: set connection mode",
+          title: "Infinite: connection mode",
+          description: "Pick WARP, Tor, direct or another route",
           group: "Infinite",
+          slash: { name: "infinite-mode" },
           palette: true,
           run: () => pickMode(),
         },
         {
           id: "opencode.infinite.settings",
           title: "Infinite: settings",
+          description: "Rotation, WARP hardening, proxies and routes",
           group: "Infinite",
-          slash: { name: "infinite-settings" },
+          slash: { name: "infinite-settings", aliases: ["infinite-options", "infinite-config"] },
           palette: true,
           run: () => openSettings(),
         },
         {
           id: "opencode.infinite.menu",
-          title: "Infinite: command (status|new-ip|mode|settings|fix|stop|force-unlock|lock-holder|auto-route|history|providers|check|auto|off|forget|diagnostics|agents)",
+          title: "Infinite: command",
+          description: "status | new-ip | mode | fix | stop | check | auto | off | forget | diagnostics | agents",
           group: "Infinite",
           slash: { name: "infinite", arguments: true },
           run: (input?: string) => runSlash(input),
         },
         {
           id: "opencode.infinite.history",
-          title: "Infinite: connection history",
+          title: "Infinite: history",
+          description: "Recent exit changes and their results",
           group: "Infinite",
+          slash: { name: "infinite-history", aliases: ["infinite-log"] },
           palette: true,
           run: () => runSlash("history"),
         },
         {
           id: "opencode.infinite.providers",
           title: "Infinite: providers",
+          description: "DeepAI and OmniRoute keys and configuration",
           group: "Infinite",
+          slash: { name: "infinite-providers", aliases: ["infinite-keys"] },
           palette: true,
           run: () => openProviders(),
         },
         {
           id: "opencode.infinite.auto-jb",
           title: "Infinite: Auto JB",
+          description: "Presets and instructions injected into AGENTS.md",
           group: "Infinite",
-          slash: { name: "infinite-auto-jb" },
+          slash: { name: "infinite-auto-jb", aliases: ["infinite-jb"] },
           palette: true,
           run: () => openAutoJb(),
         },
         {
-          id: "opencode.infinite.force-unlock",
-          title: "Infinite: force unlock rotation lock",
+          id: "opencode.infinite.fix",
+          title: "Infinite: fix connection",
+          description: "Run auto-connect and pick a working exit",
           group: "Infinite",
+          slash: { name: "infinite-fix", aliases: ["infinite-connect"] },
+          palette: true,
+          run: () => runSlash("fix"),
+        },
+        {
+          id: "opencode.infinite.check",
+          title: "Infinite: check exit IP",
+          description: "Check the current exit IP",
+          group: "Infinite",
+          slash: { name: "infinite-check" },
+          palette: true,
+          run: () => runSlash("check"),
+        },
+        {
+          id: "opencode.infinite.stop",
+          title: "Infinite: stop rotation",
+          description: "Cancel an ongoing rotation",
+          group: "Infinite",
+          slash: { name: "infinite-stop", aliases: ["infinite-cancel"] },
+          palette: true,
+          run: () => runSlash("stop"),
+        },
+        {
+          id: "opencode.infinite.force-unlock",
+          title: "Infinite: force unlock",
+          description: "Clear the rotation lock",
+          group: "Infinite",
+          slash: { name: "infinite-force-unlock" },
           palette: true,
           run: () => runSlash("force-unlock"),
         },
         {
-          id: "opencode.infinite.auto-route",
-          title: "Infinite: toggle auto route",
+          id: "opencode.infinite.lock-holder",
+          title: "Infinite: lock holder",
+          description: "Show which process holds the rotation lock",
           group: "Infinite",
+          slash: { name: "infinite-lock-holder" },
+          palette: true,
+          run: () => runSlash("lock-holder"),
+        },
+        {
+          id: "opencode.infinite.auto-route",
+          title: "Infinite: auto route",
+          description: "Toggle automatic route selection",
+          group: "Infinite",
+          slash: { name: "infinite-auto-route" },
           palette: true,
           run: () => runSlash("auto-route"),
+        },
+        {
+          id: "opencode.infinite.forget",
+          title: "Infinite: forget used exits",
+          description: "Clear the list of burned exits",
+          group: "Infinite",
+          slash: { name: "infinite-forget", aliases: ["infinite-clear-burned"] },
+          palette: true,
+          run: () => runSlash("forget"),
+        },
+        {
+          id: "opencode.infinite.diagnostics",
+          title: "Infinite: diagnostics",
+          description: "Show sidecar diagnostics",
+          group: "Infinite",
+          slash: { name: "infinite-diagnostics", aliases: ["infinite-diag"] },
+          palette: true,
+          run: () => runSlash("diagnostics"),
         },
       ],
     }))
