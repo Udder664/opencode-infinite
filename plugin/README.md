@@ -66,6 +66,28 @@ Options:
 `install-release.ps1` also accepts `-Version <x.y.z>` and `-InstallDir <path>`; the default install
 folder is `%LOCALAPPDATA%\Programs\opencode-infinite-plugin`.
 
+### From a clone of this repository on Linux
+
+```bash
+cd plugin
+bash install.sh --smoke        # builds the sidecar (cargo), stages wireproxy + Tor presets, registers the plugin
+bash install.sh --run          # same, then starts opencode
+```
+
+`install.sh` mirrors the Windows installer: it needs Rust (`rustup`, edition 2024 needs Rust >= 1.85) when
+building, uses a `wireproxy` binary already on PATH or downloads the pinned v1.1.3 Linux build with its
+SHA-256 checked, and uses the system Tor (`tor` in PATH or `/usr/bin/tor`). Options: `--skip-build` uses an
+existing `plugin/sidecar/bin/infinite-sidecar`, `--skip-register` only stages binaries, `--smoke` checks the
+sidecar control API first.
+
+The TUI half (`src/tui.tsx`) loads automatically in the OpenCode CLI/TUI: footer and sidebar status, `/infinite`
+commands, mode picker, history, providers status and diagnostics. The Desktop GUI settings dialog
+(providers, Auto JB editor, personalization) is not available in the TUI yet.
+
+On Linux, Psiphon and Lantern are Windows-only (their binaries are not bundled), Mullvad/Windscribe are not
+wired to Linux CLIs yet, and the `keyring` credential vault used by providers can panic on a tokio worker at
+startup (the sidecar keeps serving routes). WARP direct (`wireproxy`), Tor, HTTP/SOCKS proxies and Auto JB work.
+
 ### From a clone of this repository (builds the sidecar with Cargo)
 
 ```powershell
