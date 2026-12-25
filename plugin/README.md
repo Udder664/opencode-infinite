@@ -14,10 +14,9 @@ server half (src/index.ts)
   retry hook: provider.free-limit -> rotate (when auto is on) -> same request retries
   events: session.step.failed / session.execution.failed rotate early and auto-resume
           (synthetic "continue" marker, no visible user bubble)
-  /infinite command for modes, IP, diagnostics and Auto JB
 
 TUI half (src/tui.tsx)
-  footer + sidebar status, status dialog, mode picker, commands and /infinite
+  footer + sidebar status, /infinite main menu, described dialogs, mode picker and commands
 
 Desktop GUI half (gui/plugin.toml + gui/init.js, CommonJS Psychoscript)
   bottom bar, status dialog/panel, token readout + dialog, composer pill, titlebar item,
@@ -80,12 +79,14 @@ SHA-256 checked, and uses the system Tor (`tor` in PATH or `/usr/bin/tor`). Opti
 existing `plugin/sidecar/bin/infinite-sidecar`, `--skip-register` only stages binaries, `--smoke` checks the
 sidecar control API first.
 
-The TUI half (`src/tui.tsx`) loads automatically in the OpenCode CLI/TUI: footer and sidebar status, `/infinite`
-commands, mode picker, history, diagnostics, and menu-driven editors for settings, providers and Auto JB
-(`select`/`prompt`/`confirm`). The menus are grouped into sections with the current value or state right-aligned
-and color-coded (green on, gray off, yellow warning, blue info). Every action is also a slash command so it shows
-up in prompt autocomplete (see below). Provider keys are typed visibly in the TUI prompt and then stored in the
-OS credential vault. The Desktop GUI's Personalization/wallpaper tab stays desktop-only.
+The TUI half (`src/tui.tsx`) loads automatically in the OpenCode CLI/TUI: footer and sidebar status, the
+`/infinite` main menu, mode picker, history, diagnostics, and menu-driven editors for settings, providers and
+Auto JB (`select`/`prompt`/`confirm`). Dialogs open wide so every option shows a short description in the middle
+column, with the current value or state right-aligned and color-coded (green on, gray off, yellow warning, blue
+info). `/infinite` is the only slash command in prompt autocomplete; it opens the main menu when sent without
+arguments and accepts every subcommand as a pass-through (see below). The direct actions stay in the command
+palette. Provider keys are typed visibly in the TUI prompt and then stored in the OS credential vault. The
+Desktop GUI's Personalization/wallpaper tab stays desktop-only.
 
 On Linux, Psiphon and Lantern are Windows-only (their binaries are not bundled) and Mullvad/Windscribe are not
 wired to Linux CLIs yet. The `keyring` credential vault used by providers runs on its own OS thread, so it can
@@ -118,53 +119,48 @@ The config backup is written once as `opencode.json.bak-opencode-infinite`.
 
 ## `/infinite` commands
 
+`/infinite` with no arguments opens the TUI main menu:
+
+- **Connection**: Status, New exit IP, Connection mode, Fix connection, Check exit IP, Stop rotation
+- **Settings**: Settings, Providers, Auto JB
+
+Every menu option shows its description inline and its current state in color. The same actions can be run
+directly with subcommands:
+
 | Command | Effect |
 |---|---|
-| `/infinite` or `/infinite status` | mode, route, exit IP, proxy, options, gate/control ports |
+| `/infinite` | open the main menu |
+| `/infinite status` | mode, route, exit IP, proxy, options, gate/control ports |
 | `/infinite new-ip` | rotate the current route to a fresh exit IP |
 | `/infinite check` | probe the live exit IP |
+| `/infinite mode` | open the grouped connection mode picker |
+| `/infinite fix` | run auto-connect and pick a working exit |
+| `/infinite stop` / `cancel` | cancel an ongoing rotation |
+| `/infinite stop-forever` | stop continuous rotation and turn the option off |
 | `/infinite on` / `auto` | switch to AUTO |
 | `/infinite off` / `direct` / `none` | switch to NONE |
 | `/infinite warp` / `tor` / `proxy` / `socks` | switch to that mode |
 | `/infinite mullvad` / `windscribe` / `psiphon` / `lantern` / `urnetwork` | switch to that mode |
 | `/infinite forget` | forget used exit IPs |
+| `/infinite force-unlock` / `lock-holder` | clear the rotation lock / show who holds it |
+| `/infinite auto-route` | toggle automatic route selection |
+| `/infinite history` | recent connection changes |
 | `/infinite diagnostics` | print the engine log |
-| `/infinite settings` / `options` | settings menu (auto-rotate, routes, WARP, proxies, country…) |
+| `/infinite settings` / `options` / `config` | settings menu (auto-rotate, routes, WARP, proxies, country…) |
 | `/infinite providers` | providers menu (status, DeepAI/OmniRoute keys, refresh, sign-in) |
 | `/infinite agents [on\|off]` | Auto JB menu, or toggle it directly with `on`/`off` |
 | `/infinite tokens` | token totals per IP, limit events, recovery times and exit health |
 | `/infinite dashboard` | dashboard summary of tokens, limit timeline and per-exit success rates |
 | `/infinite export` | JSON export of token totals, connection history, limit events and exit stats |
 
-### TUI slash shortcuts
-
-The TUI plugin registers each action directly in prompt slash autocomplete:
-
-| Slash command | Effect |
-|---|---|
-| `/infinite-status` | connection status dialog |
-| `/infinite-new-ip` (alias `infinite-rotate`) | rotate to a fresh exit IP |
-| `/infinite-mode` | grouped connection mode picker |
-| `/infinite-settings` (aliases `infinite-options`, `infinite-config`) | settings sections: rotation, WARP, proxies & routes |
-| `/infinite-providers` (alias `infinite-keys`) | DeepAI / OmniRoute keys and configuration |
-| `/infinite-auto-jb` (alias `infinite-jb`) | Auto JB status, presets and instructions |
-| `/infinite-fix` (alias `infinite-connect`) | run auto-connect and pick a working exit |
-| `/infinite-check` | check the live exit IP |
-| `/infinite-stop` (alias `infinite-cancel`) | cancel an ongoing rotation |
-| `/infinite-force-unlock` | clear the rotation lock |
-| `/infinite-lock-holder` | show which process holds the rotation lock |
-| `/infinite-auto-route` | toggle auto route |
-| `/infinite-history` (alias `infinite-log`) | recent connection changes |
-| `/infinite-forget` (alias `infinite-clear-burned`) | forget used exit IPs |
-| `/infinite-diagnostics` (alias `infinite-diag`) | engine log and route tails |
-| `/infinite <subcommand>` | raw subcommand pass-through (see the `/infinite` table above) |
-
-Each also appears in the command palette.
+`/infinite` is the only slash command registered in TUI prompt autocomplete. The individual actions remain
+available from the command palette. The server-side `/infinite` command from earlier versions was removed so
+the TUI keymap is the single owner of the slash entry.
 
 ## Desktop settings dialog
 
 The Infinite settings open in their own modal dialog (`Settings` button, composer pill, titlebar
-commands, `/infinite-settings`), not in OpenCode's Settings page. All fork tabs live there:
+commands, `/infinite settings` in the TUI), not in OpenCode's Settings page. All fork tabs live there:
 
 - **Basic**: Advanced mode (show every connection mode), Auto-rotate, Exit country, Reinforced
   WARP, Auto-rotate attempts 15-50, Rotate until it works, Goal auto-resume, Recent connection
@@ -181,8 +177,8 @@ commands, `/infinite-settings`), not in OpenCode's Settings page. All fork tabs 
   save/delete.
 
 In the OpenCode TUI the Basic/Advanced options, Providers and Auto JB editors are available as
-menu-driven dialogs from `/infinite settings`, `/infinite providers` and `/infinite agents` (also
-`/infinite-settings` and `/infinite-auto-jb`, or the command palette). Personalization remains desktop-only.
+menu-driven dialogs from the `/infinite` main menu, from `/infinite settings`, `/infinite providers` and
+`/infinite agents`, or from the command palette. Personalization remains desktop-only.
 
 ## Wallpaper with stock OpenCode Rune 2.67.0
 
