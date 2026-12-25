@@ -82,8 +82,10 @@ sidecar control API first.
 
 The TUI half (`src/tui.tsx`) loads automatically in the OpenCode CLI/TUI: footer and sidebar status, `/infinite`
 commands, mode picker, history, diagnostics, and menu-driven editors for settings, providers and Auto JB
-(`select`/`prompt`/`confirm`). Provider keys are typed visibly in the TUI prompt and then stored in the OS
-credential vault. The Desktop GUI's Personalization/wallpaper tab stays desktop-only.
+(`select`/`prompt`/`confirm`). The menus are grouped into sections with the current value or state right-aligned
+and color-coded (green on, gray off, yellow warning, blue info). Every action is also a slash command so it shows
+up in prompt autocomplete (see below). Provider keys are typed visibly in the TUI prompt and then stored in the
+OS credential vault. The Desktop GUI's Personalization/wallpaper tab stays desktop-only.
 
 On Linux, Psiphon and Lantern are Windows-only (their binaries are not bundled) and Mullvad/Windscribe are not
 wired to Linux CLIs yet. The `keyring` credential vault used by providers runs on its own OS thread, so it can
@@ -133,6 +135,31 @@ The config backup is written once as `opencode.json.bak-opencode-infinite`.
 | `/infinite tokens` | token totals per IP, limit events, recovery times and exit health |
 | `/infinite dashboard` | dashboard summary of tokens, limit timeline and per-exit success rates |
 | `/infinite export` | JSON export of token totals, connection history, limit events and exit stats |
+
+### TUI slash shortcuts
+
+The TUI plugin registers each action directly in prompt slash autocomplete:
+
+| Slash command | Effect |
+|---|---|
+| `/infinite-status` | connection status dialog |
+| `/infinite-new-ip` (alias `infinite-rotate`) | rotate to a fresh exit IP |
+| `/infinite-mode` | grouped connection mode picker |
+| `/infinite-settings` (aliases `infinite-options`, `infinite-config`) | settings sections: rotation, WARP, proxies & routes |
+| `/infinite-providers` (alias `infinite-keys`) | DeepAI / OmniRoute keys and configuration |
+| `/infinite-auto-jb` (alias `infinite-jb`) | Auto JB status, presets and instructions |
+| `/infinite-fix` (alias `infinite-connect`) | run auto-connect and pick a working exit |
+| `/infinite-check` | check the live exit IP |
+| `/infinite-stop` (alias `infinite-cancel`) | cancel an ongoing rotation |
+| `/infinite-force-unlock` | clear the rotation lock |
+| `/infinite-lock-holder` | show which process holds the rotation lock |
+| `/infinite-auto-route` | toggle auto route |
+| `/infinite-history` (alias `infinite-log`) | recent connection changes |
+| `/infinite-forget` (alias `infinite-clear-burned`) | forget used exit IPs |
+| `/infinite-diagnostics` (alias `infinite-diag`) | engine log and route tails |
+| `/infinite <subcommand>` | raw subcommand pass-through (see the `/infinite` table above) |
+
+Each also appears in the command palette.
 
 ## Desktop settings dialog
 
