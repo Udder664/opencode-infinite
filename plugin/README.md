@@ -81,12 +81,15 @@ existing `plugin/sidecar/bin/infinite-sidecar`, `--skip-register` only stages bi
 sidecar control API first.
 
 The TUI half (`src/tui.tsx`) loads automatically in the OpenCode CLI/TUI: footer and sidebar status, `/infinite`
-commands, mode picker, history, providers status and diagnostics. The Desktop GUI settings dialog
-(providers, Auto JB editor, personalization) is not available in the TUI yet.
+commands, mode picker, history, diagnostics, and menu-driven editors for settings, providers and Auto JB
+(`select`/`prompt`/`confirm`). Provider keys are typed visibly in the TUI prompt and then stored in the OS
+credential vault. The Desktop GUI's Personalization/wallpaper tab stays desktop-only.
 
-On Linux, Psiphon and Lantern are Windows-only (their binaries are not bundled), Mullvad/Windscribe are not
-wired to Linux CLIs yet, and the `keyring` credential vault used by providers can panic on a tokio worker at
-startup (the sidecar keeps serving routes). WARP direct (`wireproxy`), Tor, HTTP/SOCKS proxies and Auto JB work.
+On Linux, Psiphon and Lantern are Windows-only (their binaries are not bundled) and Mullvad/Windscribe are not
+wired to Linux CLIs yet. The `keyring` credential vault used by providers runs on its own OS thread, so it can
+be called from the sidecar's Tokio tasks without starting a nested runtime; if no Secret Service
+(gnome-keyring/KWallet) is reachable, provider key operations return an error instead of panicking. WARP direct
+(`wireproxy`), Tor, HTTP/SOCKS proxies and Auto JB work.
 
 ### From a clone of this repository (builds the sidecar with Cargo)
 
@@ -124,7 +127,9 @@ The config backup is written once as `opencode.json.bak-opencode-infinite`.
 | `/infinite mullvad` / `windscribe` / `psiphon` / `lantern` / `urnetwork` | switch to that mode |
 | `/infinite forget` | forget used exit IPs |
 | `/infinite diagnostics` | print the engine log |
-| `/infinite agents [on\|off]` | Auto JB status or toggle |
+| `/infinite settings` / `options` | settings menu (auto-rotate, routes, WARP, proxies, country…) |
+| `/infinite providers` | providers menu (status, DeepAI/OmniRoute keys, refresh, sign-in) |
+| `/infinite agents [on\|off]` | Auto JB menu, or toggle it directly with `on`/`off` |
 | `/infinite tokens` | token totals per IP, limit events, recovery times and exit health |
 | `/infinite dashboard` | dashboard summary of tokens, limit timeline and per-exit success rates |
 | `/infinite export` | JSON export of token totals, connection history, limit events and exit stats |
@@ -147,6 +152,10 @@ commands, `/infinite-settings`), not in OpenCode's Settings page. All fork tabs 
 - **Providers**: DeepAI key + login, OmniRoute URL/key, ensure, refresh, status.
 - **AGENTS.md**: Auto JB on/off, bundled and saved presets, instruction editor, save/reset/preset
   save/delete.
+
+In the OpenCode TUI the Basic/Advanced options, Providers and Auto JB editors are available as
+menu-driven dialogs from `/infinite settings`, `/infinite providers` and `/infinite agents` (also
+`/infinite-settings` and `/infinite-auto-jb`, or the command palette). Personalization remains desktop-only.
 
 ## Wallpaper with stock OpenCode Rune 2.67.0
 
