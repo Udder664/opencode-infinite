@@ -349,6 +349,7 @@ mod tests {
         assert!(target.get("unknown").is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn linux_absolute_background_paths_are_accepted() {
         let mut target = Map::new();
