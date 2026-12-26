@@ -3,7 +3,8 @@
 #
 #   1. builds the Rust sidecar into plugin/sidecar/bin (uses cargo),
 #   2. stages wireproxy-linux-<arch> beside it (uses a prebuilt copy or downloads the pinned,
-#      checksum-verified release) and checks that Tor is available,
+#      checksum-verified release), downloads the pinned, checksum-verified Psiphon Linux core
+#      and checks that Tor is available,
 #   3. stages the Auto JB presets from ../agents,
 #   4. adds this plugin folder to the global opencode.json without touching any other setting,
 #   5. with --run, starts `opencode`; with --smoke, checks the local sidecar control API first.
@@ -28,7 +29,7 @@ for arg in "$@"; do
     --skip-build) skipBuild=1 ;;
     --skip-register) skipRegister=1 ;;
     -h|--help)
-      sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) echo "unknown option: $arg (try --help)" >&2; exit 2 ;;
@@ -96,6 +97,35 @@ installWireproxy() {
   printf '%s  %s\n' "$sum" "$tmp/wireproxy.tar.gz" | sha256sum -c - >/dev/null
   tar -xzf "$tmp/wireproxy.tar.gz" -C "$tmp" wireproxy
   install -m 755 "$tmp/wireproxy" "$target"
+}
+
+installPsiphon() {
+  local target="$binDir/psiphon-tunnel-core"
+  if [ -x "$target" ]; then
+    step "Psiphon core found: $target"
+    return
+  fi
+  if [ "$(arch)" != amd64 ]; then
+    echo "warning: the pinned Psiphon Linux core is x86_64 only; PSIPHON mode will be unavailable on $(uname -m). Set OPENCODE_PSIPHON_CORE to use another core binary." >&2
+    return
+  fi
+  local url sum tmp have
+  sum='1bc1bffba94284562e3387e45be184ccfc9edbd753da6f9d058d4c9c167e3cfb'
+  url='https://raw.githubusercontent.com/Psiphon-Labs/psiphon-tunnel-core-binaries/5ef8dc79dc7cb19b0db998bbe6c595e856f49439/linux/psiphon-tunnel-core-x86_64'
+  mkdir -p "$binDir"
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' RETURN
+  step 'Downloading official psiphon-tunnel-core (linux-x86_64, pinned and verified)'
+  if ! curl -fsSL -m 180 -o "$tmp/psiphon-tunnel-core" "$url"; then
+    echo 'warning: could not download psiphon-tunnel-core; PSIPHON mode will be unavailable until you install it or set OPENCODE_PSIPHON_CORE.' >&2
+    return
+  fi
+  have="$(sha256sum "$tmp/psiphon-tunnel-core" | awk '{print $1}')"
+  if [ "$have" != "$sum" ]; then
+    echo "warning: psiphon-tunnel-core checksum mismatch ($have); skipping install" >&2
+    return
+  fi
+  install -m 755 "$tmp/psiphon-tunnel-core" "$target"
 }
 
 installTor() {
@@ -216,14 +246,15 @@ import json, os
 s = json.loads(os.environ["STATUS"])
 t = json.loads(os.environ["TOKENS"])
 o = json.loads(os.environ["OPTIONS"])
-print("sidecar: mode=%s active=%s ip=%s warp_tunnel=%s tor=%s tokens_all=%s auto=%s attempts=%s" % (
+print("sidecar: mode=%s active=%s ip=%s warp_tunnel=%s tor=%s psiphon=%s tokens_all=%s auto=%s attempts=%s" % (
     s.get("mode"), s.get("active"), s.get("ip") or "-", s.get("warp_direct"), s.get("tor"),
-    (t.get("allTime") or {}).get("total"), o.get("auto"), o.get("attempts")))
+    (s.get("routes") or {}).get("psiphon"), (t.get("allTime") or {}).get("total"), o.get("auto"), o.get("attempts")))
 PY
 }
 
 installSidecar
 installWireproxy
+installPsiphon
 installTor
 installAgents
 [ "$skipRegister" = 1 ] || registerPlugin
