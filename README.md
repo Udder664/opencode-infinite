@@ -26,8 +26,7 @@ Both versions talk to the same CLI sidecar and use the same connection modes, so
 | The legacy Electron app (last release: 2.66.1) | **Electron desktop**, run [OpenCode Infinite.exe](https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite-desktop/2.66.1/OpenCode-Infinite.exe) |
 | A single file that runs in a terminal | [OpenCode Infinite.bat](https://gitlab.com/jekooo/opencode-infinite/-/raw/main/OpenCode%20Infinite.bat?inline=false) on Windows or [opencode-infinite.sh](https://gitlab.com/jekooo/opencode-infinite/-/raw/main/opencode-infinite.sh?inline=false) on Linux |
 | To continue a chat after a free-tier limit | either desktop with **Auto** enabled |
-| To use the same recovery engine inside normal OpenCode (CLI/TUI + Desktop) | the plugin release [plugin v0.6.1](https://gitlab.com/jekooo/opencode-infinite/-/releases/plugin-v0.6.1) (`powershell -NoProfile -ExecutionPolicy Bypass -File .\plugin\install-release.ps1 -Run` from a clone, or the one-liner in [`plugin/README.md`](plugin/README.md)) |
-| To use it inside normal OpenCode on Linux (x86_64) | the [plugin v0.7.2](https://github.com/Udder664/opencode-infinite/releases/tag/plugin-v0.7.2) one-line installer in [`plugin/README.md`](plugin/README.md) |
+| To use the same recovery engine inside normal OpenCode (CLI/TUI + Desktop) | the [plugin v0.8.0](https://github.com/Udder664/opencode-infinite/releases/tag/plugin-v0.8.0) one-line installer for Windows x64 or Linux x86_64 in [`plugin/README.md`](plugin/README.md) |
 
 Verify a download against `SHA256SUMS` before running it.
 
@@ -74,19 +73,27 @@ The Rune setup for Windows installs per user into `%LOCALAPPDATA%\Programs\OpenC
 
 macOS builds need a Mac to compile, so this release has none; the macOS Electron 2.2.32 above still works. Neither app is code-signed: verify the SHA-256 in `SHA256SUMS` before running it.
 
-## Plugin release (plugin-v0.6.1 / v0.7.2)
+## Plugin release (plugin-v0.8.0)
 
-Starting with **plugin v0.7.0** (current v0.7.2), the Linux x86_64 plugin ships through [GitHub Releases](https://github.com/Udder664/opencode-infinite/releases/tag/plugin-v0.7.2). No Rust, Cargo, Node or Git is needed: the one-line installer installs OpenCode with its official installer when it is missing, verifies the plugin archive SHA-256, downloads wireproxy, Psiphon and the Tor Expert Bundle from their official sources at install time, seeds the default Infinite configuration only when none exists and keeps existing settings. See [`plugin/README.md`](plugin/README.md#from-a-release-linux-x64-no-rust-toolchain-needed) for the one-line command and options (anonymous downloads require the repository or its release assets to be public; set `GITHUB_TOKEN` or `GH_TOKEN` for a private repository).
+Starting with **plugin v0.7.0** Linux x86_64 shipped through [GitHub Releases](https://github.com/Udder664/opencode-infinite/releases); **plugin v0.8.0** adds **Windows x64** to the same release line. No Rust, Cargo, Node, Git or administrator rights are needed on either platform: the one-line installer installs OpenCode when it is missing (official installer on Linux, official standalone build on Windows), verifies the plugin archive SHA-256, downloads wireproxy, Psiphon and the Tor Expert Bundle from their official sources at install time, seeds the default Infinite configuration only when none exists and keeps existing settings and OpenCode configuration. Helpers are not bundled in the archives.
 
-Windows x64 still uses the v0.6.1 plugin release below.
+On Windows the installer also offers to install **kitty** through **win-kitty** (`v0.51.1-win.3`, SHA-256 verified, extracted to `%LOCALAPPDATA%\Programs\kitty`), the unofficial native Windows 11 port by **ecstra** of **kitty** by **Kovid Goyal** (GPLv3, installer unsigned, Windows 11 required, no admin rights, default **Y**). Declining or an unavailable kitty falls back to a console window. It creates `OpenCode Infinite.lnk` in the Start menu and on the Desktop; the shortcut opens OpenCode in kitty and runs `opencode` automatically (or uses `cmd.exe /k opencode` as fallback). OpenCode standalone is installed to `%LOCALAPPDATA%\opencode\bin`, the plugin to `%LOCALAPPDATA%\Programs\opencode-infinite-plugin`, settings live in `%APPDATA%\opencode-infinite-plugin`, and the plugin is registered in `%USERPROFILE%\.config\opencode\opencode.json`.
 
-The plugin ships separately under the [`plugin-v0.6.1`](https://gitlab.com/jekooo/opencode-infinite/-/releases/plugin-v0.6.1) tag. The archive `opencode-infinite-plugin-0.6.1.zip` (plugin sources, prebuilt Windows x64 sidecar, DeepAI native addon, wireproxy, Tor with pluggable transports and Psiphon) lives in the package registry; the bootstrap installer verifies it against `SHA256SUMS`, extracts to `%LOCALAPPDATA%\Programs\opencode-infinite-plugin` and registers the plugin. 0.6.0 was a hardening release across the plugin, sidecar, recovery engine, token store, desktop Infinite feature, GUI/installer and terminal launchers: Stop now purges pending work and stale recovery is gated by stop generation, active-session and cleanup checks fail closed, credential/catalog lifecycles and routing state are synchronized, token/history/limit-event stores preserve and quarantine unreadable data instead of overwriting it, and async results are generation-guarded. 0.6.1 adds immediate auto-compact after a resume hits the free limit right away on the fresh IP, in both the Rust core and the plugin: the uncompacted session context is compacted before the next resume so the new IP is not burned again on the same bloated context (`OPENCODE_INFINITE_COMPACT_TOKENS` sets a minimum context-token threshold; `0` disables it):
+Windows x64 one-line installer:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -Command "iwr https://gitlab.com/jekooo/opencode-infinite/-/raw/main/plugin/install-release.ps1 -UseBasicParsing -OutFile $env:TEMP\install-oc-infinite-plugin.ps1; & $env:TEMP\install-oc-infinite-plugin.ps1 -Run"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "iwr https://raw.githubusercontent.com/Udder664/opencode-infinite/main/plugin/install-release.ps1 -UseBasicParsing -OutFile $env:TEMP\opencode-infinite-install.ps1; & $env:TEMP\opencode-infinite-install.ps1 -Run"
 ```
 
-See [`plugin/README.md`](plugin/README.md) for options and source builds.
+Linux x86_64 one-line installer:
+
+```bash
+curl -fsSL -o /tmp/opencode-infinite-install.sh https://raw.githubusercontent.com/Udder664/opencode-infinite/main/plugin/install-release.sh && bash /tmp/opencode-infinite-install.sh --run
+```
+
+See [`plugin/README.md`](plugin/README.md#from-a-release-windows-x64-no-rust-toolchain-needed) for Windows options and [`plugin/README.md`](plugin/README.md#from-a-release-linux-x64-no-rust-toolchain-needed) for Linux options (anonymous downloads require the repository or its release assets to be public; set `GITHUB_TOKEN` or `GH_TOKEN` for a private repository). See [`plugin/THIRD-PARTY-NOTICES.md`](plugin/THIRD-PARTY-NOTICES.md) for helper and win-kitty credits and licenses.
+
+The upstream [`plugin-v0.6.1`](https://gitlab.com/jekooo/opencode-infinite/-/releases/plugin-v0.6.1) release from jeko's project remains available for reference.
 
 ## Terminal launchers (legacy)
 
@@ -113,7 +120,9 @@ This GitHub repository is a modified fork maintained by **Udder664** (Linux plug
 - **jeko (jeko1107)** — original project author and maintainer.
 - **Richard-NDC** — the Rune desktop integration, the shared recovery engine, provider fixes and releases.
 - **S1lent** — the Windows terminal launcher.
-- **Udder664** — Linux plugin fork, TUI and release installer.
+- **ecstra** — [win-kitty](https://github.com/ecstra/win-kitty), the unofficial native Windows 11 port of kitty (GPLv3) offered as the plugin's Windows terminal.
+- **Kovid Goyal** — [kitty](https://sw.kovidgoyal.net/kitty/), the terminal win-kitty is based on (GPLv3).
+- **Udder664** — Linux plugin fork, Windows plugin release, TUI and release installer.
 
 Built around [OpenCode](https://github.com/anomalyco/opencode); the native shell is built on `rune`.
 

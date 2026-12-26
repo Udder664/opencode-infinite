@@ -10,6 +10,8 @@ OpenCode Infinite was originally created by **jeko (jeko1107)** — [gitlab.com/
 
 Other contributors include **Richard-NDC** (Rune desktop integration, shared recovery engine, provider fixes and releases) and **S1lent** (Windows terminal launcher).
 
+The Windows installer offers to install **kitty** through **win-kitty** ([github.com/ecstra/win-kitty](https://github.com/ecstra/win-kitty)), an unofficial native Windows 11 port of [kitty](https://sw.kovidgoyal.net/kitty/) by **Kovid Goyal**, created and maintained by **ecstra** and licensed under GPLv3. win-kitty is not an official kitty project and is not produced by Kovid Goyal; report win-kitty issues to [ecstra/win-kitty](https://github.com/ecstra/win-kitty/issues), not to upstream kitty. Its installer is unsigned and requires Windows 11; OpenCode Infinite still works without it in a console window.
+
 ```text
 infinite-sidecar.exe (Rust, plugin/sidecar)
   built from the vendored infinite-core + infinite-tokens engine
@@ -34,42 +36,46 @@ Desktop GUI half (gui/plugin.toml + gui/init.js, CommonJS Psychoscript)
 
 ### From a release (Windows x64, no Rust toolchain needed)
 
-The release archive `opencode-infinite-plugin-<version>.zip` ships the plugin sources, the
-prebuilt `infinite-sidecar.exe`, the DeepAI native addon, and the helper binaries (`wireproxy.exe`,
-`tor.exe` with its pluggable transports, `psiphon-tunnel-core.exe`). The bootstrap installer resolves the
-latest `plugin-v*` release, checks the archive's SHA-256 against `SHA256SUMS` at the release tag,
-extracts to `%LOCALAPPDATA%\Programs\opencode-infinite-plugin` and runs
-`plugin\install.ps1 -SkipBuild`:
+Starting with **plugin v0.8.0**, Windows x64 ships through [GitHub Releases](https://github.com/Udder664/opencode-infinite/releases) next to Linux. No Rust, Cargo, Node or Git is needed and **no administrator rights are required**: everything installs per user.
+
+Download the script to a file first, then run it. Downloading separately keeps the terminal's standard input available for the `kitty` prompt and `-Run`:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -Command "iwr https://gitlab.com/jekooo/opencode-infinite/-/raw/main/plugin/install-release.ps1 -UseBasicParsing -OutFile $env:TEMP\install-oc-infinite-plugin.ps1; & $env:TEMP\install-oc-infinite-plugin.ps1 -Run"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "iwr https://raw.githubusercontent.com/Udder664/opencode-infinite/main/plugin/install-release.ps1 -UseBasicParsing -OutFile $env:TEMP\opencode-infinite-install.ps1; & $env:TEMP\opencode-infinite-install.ps1 -Run"
 ```
 
-Or download `opencode-infinite-plugin-<version>.zip` from the
-[plugin v0.6.1 release](https://gitlab.com/jekooo/opencode-infinite/-/releases/plugin-v0.6.1),
-extract it and run:
+The bootstrap resolves the latest `plugin-v*` GitHub release (or `-Version <x.y.z>`), downloads `opencode-infinite-plugin-<version>-windows-x64.zip` and its `.sha256`, verifies the archive, and installs it under `%LOCALAPPDATA%\Programs\opencode-infinite-plugin`.
+
+- If `opencode` is not already available, it installs the official standalone OpenCode build from the OpenCode update API (`opencode-windows-x64.zip`, or `opencode-windows-arm64.zip` on ARM64), verifies its SHA-256, extracts it to `%LOCALAPPDATA%\opencode\bin` and adds that folder to the user `PATH`. 32-bit Windows has no official standalone build; install OpenCode with npm there and use `-SkipOpenCode`.
+- It offers to install **kitty** through **win-kitty** ([ecstra/win-kitty](https://github.com/ecstra/win-kitty), version pinned to `v0.51.1-win.3`, installer SHA-256 verified before running). The prompt defaults to **Y** and explains the recommendation: kitty gives a better terminal experience with copy and paste, mouse selection, images, tabs and GPU acceleration. The installer is unsigned, installs per user into `%LOCALAPPDATA%\Programs\kitty` and needs **Windows 11**. If kitty is already installed it is kept; if the user answers no, the system is older than Windows 11, or the install fails, the installer warns and falls back to the standard console window without aborting. Pass `-InstallTerminal` to install without asking, `-SkipTerminal` to never use kitty, or `-NoPrompt` for unattended runs (kitty is then skipped unless `-InstallTerminal` is given).
+- It then runs `plugin\install.ps1 -SkipBuild`, which downloads wireproxy (WARP), the Tor Expert Bundle and the Psiphon tunnel core from their official sources into `plugin\sidecar\bin` with checksum verification (pinned fallback when a source cannot be resolved), copies the Auto JB `agents\*.md` presets, and creates `%APPDATA%\opencode-infinite-plugin\infinite.json` with the default Infinite settings (Auto: WARP -> Psiphon -> Tor -> Lantern, 20 attempts, rotate until it works, auto-resume goal) **only when no settings file exists yet**; existing settings are preserved.
+- It registers the plugin folder in `%USERPROFILE%\.config\opencode\opencode.json` without touching other settings (replacing an older registration of this plugin instead of duplicating it) and writes one backup, `opencode.json.bak-opencode-infinite`.
+- It creates **`OpenCode Infinite.lnk`** in the Start menu and on the Desktop. The shortcut opens kitty in your user profile and runs `opencode` automatically, exactly as if you typed `opencode` and pressed Enter; the window stays open if `opencode` exits with an error. Without kitty the shortcut opens a console window (`cmd.exe /k opencode`) instead. Open it from the Start menu or Desktop after installation.
+- Helpers (`wireproxy.exe`, `tor\tor.exe` with `data\geoip*` and pluggable transports, `psiphon-tunnel-core.exe`) and existing settings are kept across upgrades. They are **not** bundled in the release archive.
+
+Options:
+
+- `-Version X.Y.Z` installs a specific `plugin-v*` release.
+- `-InstallDir PATH` changes the install folder (default `%LOCALAPPDATA%\Programs\opencode-infinite-plugin`).
+- `-Archive FILE` (with optional `-Checksum FILE`) installs a local release ZIP instead of downloading one.
+- `-Run` opens OpenCode in kitty after installing (or runs `opencode` in the current console when kitty is unavailable).
+- `-Smoke` checks the sidecar control API (protocol 2, look persistence) with a temporary state directory first.
+- `-SkipRegister` only stages the binaries without creating settings or registering the plugin.
+- `-SkipOpenCode` does not install OpenCode when it is missing.
+- `-UpdateHelpers` re-downloads helpers that are already present.
+- `-InstallTerminal`, `-SkipTerminal`, `-NoPrompt` and `-SkipShortcuts` control kitty and shortcut creation.
+
+Set `OPENCODE_INFINITE_REPO=owner/repo` for a fork, and `GITHUB_TOKEN` or `GH_TOKEN` when the repository or its release assets are private. `OPENCODE_UPDATE_API` overrides the OpenCode update API URL. These scripts are PowerShell 5.1 compatible.
+
+Uninstall: remove `%LOCALAPPDATA%\Programs\opencode-infinite-plugin`, the `OpenCode Infinite.lnk` shortcuts, and optionally `%APPDATA%\opencode-infinite-plugin`; remove the plugin folder entry from `%USERPROFILE%\.config\opencode\opencode.json`.
+
+### From a clone of this repository on Windows
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\plugin\install.ps1 -Run
 ```
 
-The prebuilt sidecar is already newer than the shipped sources, so `install.ps1` skips the Cargo
-build (pass `-SkipBuild` to force it). Both scripts keep the bundled `wireproxy.exe`, `tor.exe`,
-its pluggable transports, `psiphon-tunnel-core.exe` and the Auto JB `agents\*.md` presets beside the
-sidecar; when a helper is missing (source installs), wireproxy and Tor are copied from an installed
-OpenCode Rune or downloaded checksum-verified, and Psiphon is downloaded from its pinned release.
-The scripts add the plugin folder to
-`%USERPROFILE%\.config\opencode\opencode.json` without touching other settings, and with `-Run`
-start `opencode`.
-
-Options:
-
-- `-Smoke` checks the sidecar control API before launching.
-- `-SkipBuild` uses an existing `plugin\sidecar\bin\infinite-sidecar.exe`.
-- `-SkipRegister` only builds and stages the binaries.
-
-`install-release.ps1` also accepts `-Version <x.y.z>` and `-InstallDir <path>`; the default install
-folder is `%LOCALAPPDATA%\Programs\opencode-infinite-plugin`.
+`install.ps1` uses Rust (`cargo`) when building from source: it builds `plugin\sidecar` (`cargo build --release --locked`) into `plugin\sidecar\bin\infinite-sidecar.exe` and the DeepAI native addon (`native\deepai-machine-rs` -> `deepai_machine_rs.node`; if Cargo is missing or the build fails it warns and DeepAI falls back to the random machine id without the attribution headers). It accepts `-SkipBuild` to reuse existing binaries. Helper download, default configuration, registration, the kitty prompt and shortcuts work the same as in the release installer described above.
 
 ### From a release (Linux x64, no Rust toolchain needed)
 
@@ -149,15 +155,6 @@ its own OS thread, so it can be called from the sidecar's Tokio tasks without st
 Secret Service (gnome-keyring/KWallet) is reachable, provider key operations return an error instead of
 panicking. WARP direct (`wireproxy`), Tor, HTTP/SOCKS proxies, Psiphon, Mullvad/Windscribe CLIs, Auto JB and
 Personalization work. Win+H voice dictation remains Windows-only (see Known limits).
-
-### From a clone of this repository (builds the sidecar with Cargo)
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\plugin\install.ps1 -Run
-```
-
-The script builds `plugin\sidecar` with Cargo (`cargo build --release --locked`) and stages it as
-`plugin\sidecar\bin\infinite-sidecar.exe` before the shared staging and registration steps above.
 
 The config backup is written once as `opencode.json.bak-opencode-infinite`.
 
