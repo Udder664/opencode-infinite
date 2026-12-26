@@ -124,9 +124,10 @@ unavailable until the helper is placed there or its override variable points at 
 
 Options: `--skip-build` uses an existing `plugin/sidecar/bin/infinite-sidecar`, `--skip-register`
 only stages binaries, `--smoke` checks the sidecar control API first, and `--update-helpers`
-re-downloads helpers that are already present. Binaries are replaced by an atomic rename, so
-`install.sh` can upgrade a sidecar or helper that is still running; restart OpenCode afterwards to
-load the new build.
+re-downloads helpers that are already present. Binaries are replaced by an atomic rename, and
+`install.sh` stops a running `infinite-sidecar` process after staging so the next OpenCode launch
+loads the new build (helpers still running keep their old inode safely); restart OpenCode afterwards
+to load the new build.
 
 The TUI half (`src/tui.tsx`) loads automatically in the OpenCode CLI/TUI: footer and sidebar status, the
 `/infinite` main menu, mode picker, history, diagnostics, and menu-driven editors for settings, providers,
@@ -278,10 +279,14 @@ Every request needs `Authorization: Bearer <token>`. The sidecar creates `contro
 bytes as 64 lowercase hex characters) in its state directory on first start. The server plugin reads
 the file and hands the token to the Desktop GUI over the `opencode.infinite` RPC (`control`), because
 a Psychoscript GUI half has no filesystem access; the TUI and `install.ps1 -Smoke` read the file.
+`/status` reports `controlProtocol: 2`; the plugin only adopts a sidecar that answers with both the
+token and that marker. If a legacy sidecar still owns port `18130`, the plugin waits briefly and
+retires it before spawning the installed build (on Linux it finds the listener through `/proc`, so
+`lsof` is not required). The Desktop GUI refreshes the control token once after a `401`/`403`.
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/status` | mode, active route, exit IP, proxy, rotating/recovering, burned count, options |
+| GET | `/status` | mode, active route, exit IP, proxy, rotating/recovering, burned count, options, `controlProtocol: 2` |
 | GET/POST | `/options` | read or replace the full saved option set (POST merges omitted keys to defaults) |
 | GET | `/env` | service env (proxy vars + Auto JB config content) |
 | GET | `/tokens` | token stats (`allTime`, `ipTokens`, `ip`, `ipCount`), open limit events, recovery timings and per-exit success rates; totals reconcile from `opencode.db` every 15 s |

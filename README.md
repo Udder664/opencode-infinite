@@ -27,7 +27,7 @@ Both versions talk to the same CLI sidecar and use the same connection modes, so
 | A single file that runs in a terminal | [OpenCode Infinite.bat](https://gitlab.com/jekooo/opencode-infinite/-/raw/main/OpenCode%20Infinite.bat?inline=false) on Windows or [opencode-infinite.sh](https://gitlab.com/jekooo/opencode-infinite/-/raw/main/opencode-infinite.sh?inline=false) on Linux |
 | To continue a chat after a free-tier limit | either desktop with **Auto** enabled |
 | To use the same recovery engine inside normal OpenCode (CLI/TUI + Desktop) | the plugin release [plugin v0.6.1](https://gitlab.com/jekooo/opencode-infinite/-/releases/plugin-v0.6.1) (`powershell -NoProfile -ExecutionPolicy Bypass -File .\plugin\install-release.ps1 -Run` from a clone, or the one-liner in [`plugin/README.md`](plugin/README.md)) |
-| To use it inside normal OpenCode on Linux (x86_64) | the [plugin v0.7.1](https://github.com/Udder664/opencode-infinite/releases/tag/plugin-v0.7.1) one-line installer in [`plugin/README.md`](plugin/README.md) |
+| To use it inside normal OpenCode on Linux (x86_64) | the [plugin v0.7.2](https://github.com/Udder664/opencode-infinite/releases/tag/plugin-v0.7.2) one-line installer in [`plugin/README.md`](plugin/README.md) |
 
 Verify a download against `SHA256SUMS` before running it.
 
@@ -74,9 +74,9 @@ The Rune setup for Windows installs per user into `%LOCALAPPDATA%\Programs\OpenC
 
 macOS builds need a Mac to compile, so this release has none; the macOS Electron 2.2.32 above still works. Neither app is code-signed: verify the SHA-256 in `SHA256SUMS` before running it.
 
-## Plugin release (plugin-v0.6.1 / v0.7.1)
+## Plugin release (plugin-v0.6.1 / v0.7.2)
 
-Starting with **plugin v0.7.0** (current v0.7.1), the Linux x86_64 plugin ships through [GitHub Releases](https://github.com/Udder664/opencode-infinite/releases/tag/plugin-v0.7.1). No Rust, Cargo, Node or Git is needed: the one-line installer installs OpenCode with its official installer when it is missing, verifies the plugin archive SHA-256, downloads wireproxy, Psiphon and the Tor Expert Bundle from their official sources at install time, seeds the default Infinite configuration only when none exists and keeps existing settings. See [`plugin/README.md`](plugin/README.md#from-a-release-linux-x64-no-rust-toolchain-needed) for the one-line command and options (anonymous downloads require the repository or its release assets to be public; set `GITHUB_TOKEN` or `GH_TOKEN` for a private repository).
+Starting with **plugin v0.7.0** (current v0.7.2), the Linux x86_64 plugin ships through [GitHub Releases](https://github.com/Udder664/opencode-infinite/releases/tag/plugin-v0.7.2). No Rust, Cargo, Node or Git is needed: the one-line installer installs OpenCode with its official installer when it is missing, verifies the plugin archive SHA-256, downloads wireproxy, Psiphon and the Tor Expert Bundle from their official sources at install time, seeds the default Infinite configuration only when none exists and keeps existing settings. See [`plugin/README.md`](plugin/README.md#from-a-release-linux-x64-no-rust-toolchain-needed) for the one-line command and options (anonymous downloads require the repository or its release assets to be public; set `GITHUB_TOKEN` or `GH_TOKEN` for a private repository).
 
 Windows x64 still uses the v0.6.1 plugin release below.
 
