@@ -74,25 +74,38 @@ bash install.sh --run          # same, then starts opencode
 ```
 
 `install.sh` mirrors the Windows installer: it needs Rust (`rustup`, edition 2024 needs Rust >= 1.85) when
-building, uses a `wireproxy` binary already on PATH or downloads the pinned v1.1.3 Linux build with its
-SHA-256 checked, and uses the system Tor (`tor` in PATH or `/usr/bin/tor`). Options: `--skip-build` uses an
-existing `plugin/sidecar/bin/infinite-sidecar`, `--skip-register` only stages binaries, `--smoke` checks the
-sidecar control API first.
+building, builds the DeepAI native addon (`native/deepai-machine-rs` -> `deepai_machine_rs.node`; if Cargo is
+missing, the build fails or `--skip-build` is used, it warns and DeepAI falls back to the random machine id
+without the attribution headers), uses a `wireproxy` binary already on PATH or downloads the pinned v1.1.3 Linux build with its
+SHA-256 checked, downloads the official `psiphon-tunnel-core` Linux x86_64 build (pinned commit and SHA-256
+verified) into `plugin/sidecar/bin/psiphon-tunnel-core`, and uses the system Tor (`tor` in PATH or
+`/usr/bin/tor`). If the Psiphon download fails or the checksum does not match, `install.sh` warns and keeps
+going; `PSIPHON` then reports as unavailable until the core is placed there or `OPENCODE_PSIPHON_CORE` points
+at one. Options: `--skip-build` uses an existing `plugin/sidecar/bin/infinite-sidecar`, `--skip-register` only
+stages binaries, `--smoke` checks the sidecar control API first. Binaries are replaced by an atomic rename, so
+`install.sh` can upgrade a sidecar or helper that is still running; restart OpenCode afterwards to load the new
+build.
 
 The TUI half (`src/tui.tsx`) loads automatically in the OpenCode CLI/TUI: footer and sidebar status, the
-`/infinite` main menu, mode picker, history, diagnostics, and menu-driven editors for settings, providers and
-Auto JB (`select`/`prompt`/`confirm`). Dialogs open wide so every option shows a short description in the middle
-column, with the current value or state right-aligned and color-coded (green on, gray off, yellow warning, blue
-info). `/infinite` is the only slash command in prompt autocomplete; it opens the main menu when sent without
-arguments and accepts every subcommand as a pass-through (see below). The direct actions stay in the command
-palette. Provider keys are typed visibly in the TUI prompt and then stored in the OS credential vault. The
-Desktop GUI's Personalization/wallpaper tab stays desktop-only.
+`/infinite` main menu, mode picker, history, diagnostics, and menu-driven editors for settings, providers,
+Auto JB and Personalization/look (`select`/`prompt`/`confirm`). Dialogs open wide so every option shows a short
+description in the middle column, with the current value or state right-aligned and color-coded (green on,
+gray off, yellow warning, blue info). `/infinite` is the only slash command in prompt autocomplete; it opens
+the main menu when sent without arguments and accepts every subcommand as a pass-through (see below). The
+direct actions stay in the command palette. Provider keys are typed visibly in the TUI prompt and then stored
+in the OS credential vault.
 
-On Linux, Psiphon and Lantern are Windows-only (their binaries are not bundled) and Mullvad/Windscribe are not
-wired to Linux CLIs yet. The `keyring` credential vault used by providers runs on its own OS thread, so it can
-be called from the sidecar's Tokio tasks without starting a nested runtime; if no Secret Service
-(gnome-keyring/KWallet) is reachable, provider key operations return an error instead of panicking. WARP direct
-(`wireproxy`), Tor, HTTP/SOCKS proxies and Auto JB work.
+On Linux, `install.sh` provisions the Psiphon core (x86_64 only; on arm64 `PSIPHON` stays unavailable unless
+you supply a compatible core through `OPENCODE_PSIPHON_CORE`). Lantern is not supported on Linux: the current
+`getlantern/radiance` project no longer ships the standalone `lantern-radiance` binary with the flags the
+engine uses (Lantern v11 Linux runs a `lanternd` daemon driven over IPC), so the `LANTERN` mode only works if
+`OPENCODE_LANTERN_CORE` points at a compatible core. Mullvad and Windscribe are wired to their Linux CLIs
+(`mullvad` and `windscribe-cli` on PATH or in `/usr/bin`/`/usr/local/bin`); the app switcher uses the CLI
+`connect`/`disconnect`/`relay set location` commands. The `keyring` credential vault used by providers runs on
+its own OS thread, so it can be called from the sidecar's Tokio tasks without starting a nested runtime; if no
+Secret Service (gnome-keyring/KWallet) is reachable, provider key operations return an error instead of
+panicking. WARP direct (`wireproxy`), Tor, HTTP/SOCKS proxies, Psiphon, Mullvad/Windscribe CLIs, Auto JB and
+Personalization work. Win+H voice dictation remains Windows-only (see Known limits).
 
 ### From a clone of this repository (builds the sidecar with Cargo)
 
@@ -122,7 +135,14 @@ The config backup is written once as `opencode.json.bak-opencode-infinite`.
 `/infinite` with no arguments opens the TUI main menu:
 
 - **Connection**: Status, New exit IP, Connection mode, Fix connection, Check exit IP, Stop rotation
-- **Settings**: Settings, Providers, Auto JB
+- **Usage**: Tokens, Dashboard, Export
+- **Settings**: Settings, Providers, Auto JB, Personalization
+
+Inside **Settings** are Rotation & retries, WARP & hardening, Proxies & routes, Personalization and
+Restore defaults (with confirmation). **Personalization** edits the host look file (wallpaper path,
+opacity, blur, fit and pause; advanced mode, full status detail, dialog opacity and window size; theme
+colors, composer/recovery opacity and rainbow target) and can reset the look to defaults; changes are
+merged through `POST /look` and take effect after restarting OpenCode Rune.
 
 Every menu option shows its description inline and its current state in color. The same actions can be run
 directly with subcommands:
@@ -146,7 +166,9 @@ directly with subcommands:
 | `/infinite auto-route` | toggle automatic route selection |
 | `/infinite history` | recent connection changes |
 | `/infinite diagnostics` | print the engine log |
-| `/infinite settings` / `options` / `config` | settings menu (auto-rotate, routes, WARP, proxies, country…) |
+| `/infinite settings` / `options` / `config` | settings menu (auto-rotate, routes, WARP, proxies, country, personalization, restore defaults) |
+| `/infinite look` / `personalization` / `appearance` | Personalization/look menu (wallpaper, colors, window, advanced mode) |
+| `/infinite defaults` / `restore-defaults` | restore default rotation and route options (asks first) |
 | `/infinite providers` | providers menu (status, DeepAI/OmniRoute keys, refresh, sign-in) |
 | `/infinite agents [on\|off]` | Auto JB menu, or toggle it directly with `on`/`off` |
 | `/infinite tokens` | token totals per IP, limit events, recovery times and exit health |
@@ -176,9 +198,12 @@ commands, `/infinite settings` in the TUI), not in OpenCode's Settings page. All
 - **AGENTS.md**: Auto JB on/off, bundled and saved presets, instruction editor, save/reset/preset
   save/delete.
 
-In the OpenCode TUI the Basic/Advanced options, Providers and Auto JB editors are available as
-menu-driven dialogs from the `/infinite` main menu, from `/infinite settings`, `/infinite providers` and
-`/infinite agents`, or from the command palette. Personalization remains desktop-only.
+In the OpenCode TUI the Basic/Advanced options, Providers, Auto JB and Personalization/look editors are
+available as menu-driven dialogs from the `/infinite` main menu, from `/infinite settings`,
+`/infinite providers`, `/infinite agents` and `/infinite look`, or from the command palette. Restore defaults
+is in the TUI Settings menu and under `/infinite defaults`; it resets rotation and route options (auto-rotate
+on, rotate-until-it-works and goal auto-resume off, exit country and custom proxies cleared). Voice dictation
+stays in the Desktop GUI on Windows only.
 
 ## Wallpaper with stock OpenCode Rune 2.67.0
 
@@ -186,11 +211,12 @@ The wallpaper is a host feature: OpenCode Rune paints the picture or video behin
 its own look file. The plugin cannot paint behind the window itself, so it writes the host fields
 into that file and lets Rune read them:
 
-1. In **Settings -> Infinite -> Personalization** set the background path, interface opacity,
-   blur, fit and pause state. Each change is merged into
-   `%APPDATA%\rune-opencode\infinite\infinite-look.json` (stable channel
-   `%APPDATA%\rune-opencode.stable\infinite\infinite-look.json`); unknown keys are preserved and
-   values are clamped like the host's `load_look`.
+1. In **Settings -> Infinite -> Personalization** (Desktop GUI) or the TUI's **Personalization** menu
+   set the background path, interface opacity, blur, fit and pause state. Each change is merged into
+   `%APPDATA%\rune-opencode\infinite\infinite-look.json` on Windows (stable channel
+   `%APPDATA%\rune-opencode.stable\infinite\infinite-look.json`), and on Linux into
+   `${XDG_DATA_HOME:-~/.local/share}/rune-opencode/infinite/infinite-look.json` (same `.stable`/`.beta`
+   channel variants); unknown keys are preserved and values are clamped like the host's `load_look`.
 2. **Close and reopen OpenCode Rune.** Stock Rune reads the look file once at launch and has no
    watcher, so the new background appears on the next start.
 3. Rune's own **Personalization** tab still applies its edits live. Do not touch those controls
@@ -268,7 +294,9 @@ when the host instruction loader already includes the same file.
 - No window-backdrop hook in the plugin API, so the plugin writes the background image/video
   path, opacity, blur, fit and pause state into OpenCode Rune's host look file
   (`%APPDATA%\rune-opencode\infinite\infinite-look.json`, stable channel
-  `%APPDATA%\rune-opencode.stable\infinite\infinite-look.json`). Stock Rune 2.67.0 paints the
+  `%APPDATA%\rune-opencode.stable\infinite\infinite-look.json`; Linux:
+  `${XDG_DATA_HOME:-~/.local/share}/rune-opencode/infinite/infinite-look.json` with the same
+  `.stable`/`.beta` variants). Stock Rune 2.67.0 paints the
   wallpaper from that file at launch only: apply a plugin-side edit by closing and reopening
   Rune (Rune's own Personalization dialog edits live; its Import keeps the running window's
   background and rewrites the file). Live plugin writes would need a watcher in the Rune host.

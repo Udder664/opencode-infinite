@@ -101,6 +101,65 @@ const MODES: {
   { id: "NONE", label: "None", category: "Direct", footer: "no tunnel", tone: "off", description: "Direct connection, no proxy" },
 ]
 
+type Look = {
+  dialogOpacity?: number
+  modalW?: number
+  modalH?: number
+  bgPath?: string
+  bgOpacity?: number
+  bgBlur?: number
+  bgFit?: string
+  bgPaused?: boolean
+  accentColor?: string
+  textColor?: string
+  composerColor?: string
+  composerOpacity?: number
+  composerBorder?: string
+  recoveryColor?: string
+  recoveryOpacity?: number
+  rainbowTarget?: string
+  showAllModes?: boolean
+  verboseStatus?: boolean
+  winDictation?: boolean
+}
+
+type LookResponse = {
+  ok?: boolean
+  path?: string
+  exists?: boolean
+  look?: Look
+  saved?: boolean
+  message?: string
+}
+
+const DEFAULT_LOOK = {
+  dialogOpacity: 95,
+  modalW: 1120,
+  modalH: 840,
+  bgPath: "",
+  bgOpacity: 78,
+  bgBlur: 0,
+  bgFit: "fill",
+  bgPaused: false,
+  accentColor: "",
+  textColor: "",
+  composerColor: "",
+  composerOpacity: 100,
+  composerBorder: "",
+  recoveryColor: "",
+  recoveryOpacity: 100,
+  rainbowTarget: "text",
+  showAllModes: false,
+  verboseStatus: false,
+  winDictation: false,
+}
+
+const BG_PATH_EXT = /\.(png|jpe?g|gif|webp|bmp|svg|mp4|m4v|webm|mov)$/i
+
+function isAbsoluteBackgroundPath(text: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(text) || text.startsWith("/") || text.startsWith("\\\\")
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
@@ -600,6 +659,431 @@ export default Plugin.define({
       }
     }
 
+    const openLook = async () => {
+      const loadLook = async (): Promise<LookResponse | null> => {
+        const res = await request<LookResponse>("/look", undefined, 15_000)
+        if (!res || res.ok === false) {
+          await context.ui.dialog.alert({
+            title: "Infinite: personalization",
+            message: res?.message ?? "Look file unavailable.",
+          })
+          return null
+        }
+        return res
+      }
+
+      const saveLook = async (patch: Look, note = "look saved — restart OpenCode Rune to apply"): Promise<boolean> => {
+        const res = await postJson<LookResponse>("/look", patch, 15_000)
+        if (!res) {
+          toast("infinite: sidecar did not answer", "error")
+          return false
+        }
+        if (res.ok === false) {
+          toast(`infinite: ${res.message ?? "look was not saved"}`, "error")
+          return false
+        }
+        if (res.saved === false) {
+          toast(`infinite: ${res.message ?? "nothing changed"}`)
+          return false
+        }
+        toast(`infinite: ${note}`, "success")
+        return true
+      }
+
+      const askNumber = async (
+        title: string,
+        description: string,
+        value: number,
+        min: number,
+        max: number,
+      ): Promise<number | undefined> => {
+        const raw = await context.ui.dialog.prompt({
+          title,
+          description,
+          placeholder: String(value),
+          value: String(value),
+        })
+        if (raw === undefined) return undefined
+        const text = raw.trim()
+        const n = Number(text)
+        if (!text || !Number.isInteger(n) || n < min || n > max) {
+          toast(`infinite: enter a whole number from ${min} to ${max}`, "error")
+          return undefined
+        }
+        return n
+      }
+
+      const askColor = async (title: string, current?: string): Promise<string | undefined> => {
+        const raw = await context.ui.dialog.prompt({
+          title,
+          description: "Hex color like #38bdf8, or empty for the theme default.",
+          placeholder: "#38bdf8",
+          value: current ?? "",
+        })
+        if (raw === undefined) return undefined
+        const color = raw.trim()
+        if (color && !/^#[0-9a-fA-F]{6}$/.test(color)) {
+          toast("infinite: color must be #rrggbb or empty", "error")
+          return undefined
+        }
+        return color
+      }
+
+      const bgName = (path?: string) => (path ? path.split(/[\\/]/).pop() || path : "none")
+
+      const editWallpaper = async (): Promise<void> => {
+        while (true) {
+          const res = await loadLook()
+          if (!res) return
+          const look = res.look ?? {}
+          const picked = await selectMenu({
+            title: "Infinite: wallpaper",
+            placeholder: "Pick a wallpaper setting",
+            options: [
+              textOption(
+                "bgPath",
+                "Background file",
+                bgName(look.bgPath),
+                "Wallpaper",
+                look.bgPath ? "on" : "off",
+                "Absolute image or video path",
+              ),
+              textOption(
+                "bgOpacity",
+                "Background opacity",
+                `${look.bgOpacity ?? DEFAULT_LOOK.bgOpacity}%`,
+                "Wallpaper",
+                "info",
+                "Wallpaper opacity 0-100",
+              ),
+              textOption(
+                "bgBlur",
+                "Background blur",
+                `${look.bgBlur ?? DEFAULT_LOOK.bgBlur}%`,
+                "Wallpaper",
+                "info",
+                "Wallpaper blur 0-100",
+              ),
+              textOption(
+                "bgFit",
+                "Background fit",
+                look.bgFit ?? DEFAULT_LOOK.bgFit,
+                "Wallpaper",
+                "info",
+                "Crop or show the whole image",
+              ),
+              toggleOption("bgPaused", "Pause background video", look.bgPaused === true, "Wallpaper", "Freeze animated wallpapers"),
+              menuOption({ title: "Back", value: "back", description: "Return to personalization" }),
+            ],
+          })
+          if (!picked || picked === "back") return
+
+          if (picked === "bgPath") {
+            const raw = await context.ui.dialog.prompt({
+              title: "Infinite: background file",
+              description:
+                "Absolute path to an image or video (PNG, JPG, GIF, WebP, BMP, SVG, MP4, WebM, MOV). Empty clears it.",
+              placeholder: "/home/user/Pictures/wallpaper.png",
+              value: look.bgPath ?? "",
+            })
+            if (raw === undefined) continue
+            const path = raw.trim()
+            if (path && (!isAbsoluteBackgroundPath(path) || !BG_PATH_EXT.test(path))) {
+              toast("infinite: background must be an absolute image or video path", "error")
+              continue
+            }
+            await saveLook({ bgPath: path })
+            continue
+          }
+
+          if (picked === "bgOpacity" || picked === "bgBlur") {
+            const blur = picked === "bgBlur"
+            const current = blur ? look.bgBlur ?? DEFAULT_LOOK.bgBlur : look.bgOpacity ?? DEFAULT_LOOK.bgOpacity
+            const n = await askNumber(
+              `Infinite: background ${blur ? "blur" : "opacity"}`,
+              "Whole number from 0 to 100.",
+              current,
+              0,
+              100,
+            )
+            if (n !== undefined) await saveLook(blur ? { bgBlur: n } : { bgOpacity: n })
+            continue
+          }
+
+          if (picked === "bgFit") {
+            const fit = await selectMenu({
+              title: "Infinite: background fit",
+              placeholder: "Pick how the background fits",
+              current: look.bgFit ?? DEFAULT_LOOK.bgFit,
+              options: [
+                menuOption({ title: "Fill", value: "fill", description: "Crop to cover the window", footer: "default", tone: "info" }),
+                menuOption({ title: "Fit", value: "fit", description: "Show the whole background", footer: "letterbox", tone: "info" }),
+              ],
+            })
+            if (fit) await saveLook({ bgFit: fit })
+            continue
+          }
+
+          if (picked === "bgPaused") await saveLook({ bgPaused: look.bgPaused !== true })
+        }
+      }
+
+      const editInterface = async (): Promise<void> => {
+        while (true) {
+          const res = await loadLook()
+          if (!res) return
+          const look = res.look ?? {}
+          const picked = await selectMenu({
+            title: "Infinite: window & interface",
+            placeholder: "Pick a look setting",
+            options: [
+              toggleOption("showAllModes", "Advanced mode", look.showAllModes === true, "Interface", "Show every connection mode"),
+              toggleOption("verboseStatus", "Full status detail", look.verboseStatus === true, "Interface", "Show IP, timings and resumed state"),
+              textOption(
+                "dialogOpacity",
+                "Dialog opacity",
+                `${look.dialogOpacity ?? DEFAULT_LOOK.dialogOpacity}%`,
+                "Window",
+                "info",
+                "Dialog opacity 0-100",
+              ),
+              textOption(
+                "modalW",
+                "Window width",
+                String(look.modalW ?? DEFAULT_LOOK.modalW),
+                "Window",
+                "info",
+                "Width from 420 to 1280",
+              ),
+              textOption(
+                "modalH",
+                "Window height",
+                String(look.modalH ?? DEFAULT_LOOK.modalH),
+                "Window",
+                "info",
+                "Height from 320 to 960",
+              ),
+              menuOption({ title: "Back", value: "back", description: "Return to personalization" }),
+            ],
+          })
+          if (!picked || picked === "back") return
+
+          if (picked === "showAllModes") {
+            await saveLook({ showAllModes: look.showAllModes !== true })
+            continue
+          }
+          if (picked === "verboseStatus") {
+            await saveLook({ verboseStatus: look.verboseStatus !== true })
+            continue
+          }
+          if (picked === "dialogOpacity") {
+            const n = await askNumber(
+              "Infinite: dialog opacity",
+              "Whole number from 0 to 100.",
+              look.dialogOpacity ?? DEFAULT_LOOK.dialogOpacity,
+              0,
+              100,
+            )
+            if (n !== undefined) await saveLook({ dialogOpacity: n })
+            continue
+          }
+          if (picked === "modalW" || picked === "modalH") {
+            const width = picked === "modalW"
+            const min = width ? 420 : 320
+            const max = width ? 1280 : 960
+            const current = width ? look.modalW ?? DEFAULT_LOOK.modalW : look.modalH ?? DEFAULT_LOOK.modalH
+            const n = await askNumber(
+              `Infinite: window ${width ? "width" : "height"}`,
+              `Whole number from ${min} to ${max}.`,
+              current,
+              min,
+              max,
+            )
+            if (n !== undefined) await saveLook(width ? { modalW: n } : { modalH: n })
+          }
+        }
+      }
+
+      const editColors = async (): Promise<void> => {
+        while (true) {
+          const res = await loadLook()
+          if (!res) return
+          const look = res.look ?? {}
+          const picked = await selectMenu({
+            title: "Infinite: colors",
+            placeholder: "Pick a color setting",
+            options: [
+              textOption(
+                "accentColor",
+                "Primary color",
+                look.accentColor || "theme",
+                "Colors",
+                look.accentColor ? "on" : "off",
+                "Infinite Custom theme accent",
+              ),
+              textOption(
+                "textColor",
+                "Text color",
+                look.textColor || "theme",
+                "Colors",
+                look.textColor ? "on" : "off",
+                "Infinite Custom theme ink",
+              ),
+              textOption(
+                "composerColor",
+                "Composer color",
+                look.composerColor || "theme",
+                "Colors",
+                look.composerColor ? "on" : "off",
+                "Composer background color",
+              ),
+              textOption(
+                "composerBorder",
+                "Composer border",
+                look.composerBorder || "theme",
+                "Colors",
+                look.composerBorder ? "on" : "off",
+                "Composer border color",
+              ),
+              textOption(
+                "recoveryColor",
+                "Recovery color",
+                look.recoveryColor || "theme",
+                "Colors",
+                look.recoveryColor ? "on" : "off",
+                "Recovery indicator color",
+              ),
+              textOption(
+                "composerOpacity",
+                "Composer opacity",
+                `${look.composerOpacity ?? DEFAULT_LOOK.composerOpacity}%`,
+                "Opacity",
+                "info",
+                "Composer opacity 0-100",
+              ),
+              textOption(
+                "recoveryOpacity",
+                "Recovery opacity",
+                `${look.recoveryOpacity ?? DEFAULT_LOOK.recoveryOpacity}%`,
+                "Opacity",
+                "info",
+                "Recovery opacity 0-100",
+              ),
+              textOption(
+                "rainbowTarget",
+                "Rainbow target",
+                look.rainbowTarget ?? DEFAULT_LOOK.rainbowTarget,
+                "Effects",
+                "info",
+                "Where the rainbow accent paints",
+              ),
+              menuOption({ title: "Back", value: "back", description: "Return to personalization" }),
+            ],
+          })
+          if (!picked || picked === "back") return
+
+          if (picked === "accentColor" || picked === "textColor" || picked === "composerColor" || picked === "composerBorder" || picked === "recoveryColor") {
+            const color = await askColor(`Infinite: ${picked.replace(/([A-Z])/g, " $1").toLowerCase()}`, look[picked] ?? "")
+            if (color === undefined) continue
+            if (picked === "accentColor") await saveLook({ accentColor: color })
+            else if (picked === "textColor") await saveLook({ textColor: color })
+            else if (picked === "composerColor") await saveLook({ composerColor: color })
+            else if (picked === "composerBorder") await saveLook({ composerBorder: color })
+            else await saveLook({ recoveryColor: color })
+            continue
+          }
+
+          if (picked === "composerOpacity" || picked === "recoveryOpacity") {
+            const recovery = picked === "recoveryOpacity"
+            const current = recovery ? look.recoveryOpacity ?? DEFAULT_LOOK.recoveryOpacity : look.composerOpacity ?? DEFAULT_LOOK.composerOpacity
+            const n = await askNumber(
+              `Infinite: ${recovery ? "recovery" : "composer"} opacity`,
+              "Whole number from 0 to 100.",
+              current,
+              0,
+              100,
+            )
+            if (n !== undefined) await saveLook(recovery ? { recoveryOpacity: n } : { composerOpacity: n })
+            continue
+          }
+
+          if (picked === "rainbowTarget") {
+            const target = await selectMenu({
+              title: "Infinite: rainbow target",
+              placeholder: "Pick what the rainbow paints",
+              current: look.rainbowTarget ?? DEFAULT_LOOK.rainbowTarget,
+              options: [
+                menuOption({ title: "Text", value: "text", description: "Paint rainbow colors on text", footer: "default", tone: "info" }),
+                menuOption({ title: "Background", value: "background", description: "Paint rainbow colors behind text", footer: "background", tone: "info" }),
+              ],
+            })
+            if (target) await saveLook({ rainbowTarget: target })
+          }
+        }
+      }
+
+      while (true) {
+        const res = await loadLook()
+        if (!res) return
+        const look = res.look ?? {}
+        const bg = look.bgPath || ""
+        const customColors = [look.accentColor, look.textColor, look.composerColor, look.composerBorder, look.recoveryColor].filter(Boolean).length
+        const picked = await selectMenu({
+          title: "Infinite: personalization",
+          placeholder: "Pick a look section",
+          options: [
+            menuOption({
+              title: "Wallpaper",
+              value: "wallpaper",
+              category: "Host look",
+              description: "Background image or video",
+              footer: bgName(bg),
+              tone: bg ? "on" : "off",
+            }),
+            menuOption({
+              title: "Window & interface",
+              value: "interface",
+              category: "Host look",
+              description: "Opacity, window size, advanced mode",
+              footer: look.showAllModes ? "advanced" : "basic",
+              tone: "info",
+            }),
+            menuOption({
+              title: "Colors",
+              value: "colors",
+              category: "Host look",
+              description: "Theme colors and effects",
+              footer: customColors ? `${customColors} custom` : "theme",
+              tone: customColors ? "on" : "off",
+            }),
+            menuOption({
+              title: "Reset look to defaults",
+              value: "reset",
+              category: "Host look",
+              description: "Restore the default look file",
+              footer: "defaults",
+              tone: "warn",
+            }),
+            menuOption({ title: "Back", value: "back", description: "Return to settings" }),
+          ],
+        })
+        if (!picked || picked === "back") return
+        if (picked === "reset") {
+          const ok = await context.ui.dialog.confirm({
+            title: "Infinite: reset look",
+            message: "Restore the host look file to the plugin defaults? This clears the wallpaper and custom colors; restart OpenCode Rune to apply.",
+            label: { confirm: "Reset look", cancel: "Cancel" },
+          })
+          if (ok !== true) continue
+          await saveLook({ ...DEFAULT_LOOK }, "look reset — restart OpenCode Rune to apply")
+          continue
+        }
+        if (picked === "wallpaper") await editWallpaper()
+        else if (picked === "interface") await editInterface()
+        else if (picked === "colors") await editColors()
+      }
+    }
+
     const openSettings = async () => {
       while (true) {
         const o = await loadOptions()
@@ -633,6 +1117,22 @@ export default Plugin.define({
               footer: `${o.country || "any"} · ${proxies ? `${proxies} proxies` : "no proxies"}`,
               tone: proxies ? "info" : "off",
             }),
+            menuOption({
+              title: "Personalization",
+              value: "look",
+              category: "Appearance",
+              description: "Wallpaper, colors, advanced mode",
+              footer: "look file",
+              tone: "info",
+            }),
+            menuOption({
+              title: "Restore defaults",
+              value: "defaults",
+              category: "Maintenance",
+              description: "Reset rotation and route options",
+              footer: "defaults",
+              tone: "warn",
+            }),
             menuOption({ title: "Back", value: "back", description: "Return to the main menu" }),
           ],
         })
@@ -640,6 +1140,18 @@ export default Plugin.define({
         if (picked === "rotation") await editRotationSettings()
         else if (picked === "warp") await editWarpSettings()
         else if (picked === "routes") await editRouteSettings()
+        else if (picked === "look") await openLook()
+        else if (picked === "defaults") {
+          const ok = await context.ui.dialog.confirm({
+            title: "Infinite: restore defaults",
+            message:
+              "Restore default options? This turns auto-rotate on, turns off rotate-until-it-works and goal auto-resume, and clears exit country and custom proxies.",
+            label: { confirm: "Restore defaults", cancel: "Cancel" },
+          })
+          if (ok !== true) continue
+          const res = await post<{ ok?: boolean; message?: string }>("/defaults", 20_000)
+          if (report(res, "defaults restored")) await poll()
+        }
       }
     }
 
@@ -1162,6 +1674,30 @@ export default Plugin.define({
               tone: current?.rotating ? "warn" : "off",
             }),
             menuOption({
+              title: "Tokens",
+              value: "tokens",
+              category: "Usage",
+              description: "Token totals, limits and exit health",
+              footer: "usage",
+              tone: "info",
+            }),
+            menuOption({
+              title: "Dashboard",
+              value: "dashboard",
+              category: "Usage",
+              description: "Token summary, recovery times and exit rates",
+              footer: "summary",
+              tone: "info",
+            }),
+            menuOption({
+              title: "Export",
+              value: "export",
+              category: "Usage",
+              description: "JSON export of token and connection stats",
+              footer: "json",
+              tone: "info",
+            }),
+            menuOption({
               title: "Settings",
               value: "settings",
               category: "Settings",
@@ -1185,6 +1721,14 @@ export default Plugin.define({
               footer: "presets",
               tone: "info",
             }),
+            menuOption({
+              title: "Personalization",
+              value: "look",
+              category: "Settings",
+              description: "Wallpaper, colors, advanced mode",
+              footer: "look file",
+              tone: "info",
+            }),
           ],
         })
         if (!picked) return
@@ -1200,12 +1744,17 @@ export default Plugin.define({
           await openAutoJb()
           continue
         }
+        if (picked === "look") {
+          await openLook()
+          continue
+        }
         if (picked === "status") await showStatus()
         else if (picked === "new-ip") await rotate()
         else if (picked === "mode") await pickMode()
         else if (picked === "fix") await runSlash("fix")
         else if (picked === "check") await runSlash("check")
         else if (picked === "stop") await runSlash("stop")
+        else if (picked === "tokens" || picked === "dashboard" || picked === "export") await runSlash(picked)
         return
       }
     }
@@ -1321,6 +1870,24 @@ export default Plugin.define({
           case "config":
             await openSettings()
             break
+          case "look":
+          case "personalization":
+          case "appearance":
+            await openLook()
+            break
+          case "defaults":
+          case "restore-defaults": {
+            const ok = await context.ui.dialog.confirm({
+              title: "Infinite: restore defaults",
+              message:
+                "Restore default options? This turns auto-rotate on, turns off rotate-until-it-works and goal auto-resume, and clears exit country and custom proxies.",
+              label: { confirm: "Restore defaults", cancel: "Cancel" },
+            })
+            if (ok !== true) break
+            const res = await post<{ ok?: boolean; message?: string }>("/defaults", 20_000)
+            if (report(res, "defaults restored")) await poll()
+            break
+          }
           case "check": {
             const res = await post<{ ok?: boolean; ip?: string; message?: string }>("/check-ip", 30_000)
             if (!res) {
@@ -1467,7 +2034,7 @@ export default Plugin.define({
         {
           id: "opencode.infinite.menu",
           title: "Infinite: menu and commands",
-          description: "Open the main menu, or pass status, new-ip, mode, fix, stop, tokens, dashboard, export and more",
+          description: "Open the main menu, or pass status, new-ip, mode, fix, stop, look, defaults, tokens, dashboard, export and more",
           group: "Infinite",
           slash: { name: "infinite", arguments: true },
           run: (input?: string) => runSlash(input),
@@ -1495,6 +2062,22 @@ export default Plugin.define({
           group: "Infinite",
           palette: true,
           run: () => openAutoJb(),
+        },
+        {
+          id: "opencode.infinite.look",
+          title: "Infinite: personalization",
+          description: "Wallpaper, colors, window look and advanced mode",
+          group: "Infinite",
+          palette: true,
+          run: () => openLook(),
+        },
+        {
+          id: "opencode.infinite.restore-defaults",
+          title: "Infinite: restore defaults",
+          description: "Reset rotation and route options",
+          group: "Infinite",
+          palette: true,
+          run: () => runSlash("defaults"),
         },
         {
           id: "opencode.infinite.fix",
@@ -1559,6 +2142,30 @@ export default Plugin.define({
           group: "Infinite",
           palette: true,
           run: () => runSlash("diagnostics"),
+        },
+        {
+          id: "opencode.infinite.tokens",
+          title: "Infinite: tokens",
+          description: "Token totals, limit events and exit health",
+          group: "Infinite",
+          palette: true,
+          run: () => runSlash("tokens"),
+        },
+        {
+          id: "opencode.infinite.dashboard",
+          title: "Infinite: dashboard",
+          description: "Token summary, recovery times and exit rates",
+          group: "Infinite",
+          palette: true,
+          run: () => runSlash("dashboard"),
+        },
+        {
+          id: "opencode.infinite.export",
+          title: "Infinite: export",
+          description: "JSON export of tokens, history and exit stats",
+          group: "Infinite",
+          palette: true,
+          run: () => runSlash("export"),
         },
       ],
     }))
