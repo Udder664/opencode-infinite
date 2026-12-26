@@ -2,6 +2,9 @@
 <#
 Installs the OpenCode Infinite plugin from a published release (no Rust toolchain needed):
 
+Original project by jeko (jeko1107): https://gitlab.com/jekooo/opencode-infinite
+This plugin fork is maintained by Udder664; the original author is not responsible for changes made in this fork.
+
   1. resolves the latest plugin-v* release (or uses -Version),
   2. downloads opencode-infinite-plugin-<version>.zip from the GitLab package registry,
   3. checks its SHA-256 against SHA256SUMS at the release tag,
@@ -94,5 +97,7 @@ if ($Run) { $arguments.Run = $true }
 if ($Smoke) { $arguments.Smoke = $true }
 if ($SkipRegister) { $arguments.SkipRegister = $true }
 
+Write-Host 'OpenCode Infinite - original project by jeko (jeko1107): https://gitlab.com/jekooo/opencode-infinite'
+Write-Host 'This plugin fork is maintained by Udder664; the original author is not responsible for changes in it.'
 Step "Running $installer"
 & $installer @arguments

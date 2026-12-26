@@ -2,6 +2,9 @@
 <#
 Installs the OpenCode Infinite plugin from this folder:
 
+Original project by jeko (jeko1107): https://gitlab.com/jekooo/opencode-infinite
+This plugin fork is maintained by Udder664; the original author is not responsible for changes made in this fork.
+
   1. builds the Rust sidecar into plugin\sidecar\bin (uses cargo),
   2. stages wireproxy.exe, tor.exe and psiphon-tunnel-core.exe beside it (uses the prebuilt copies
      in a release archive; otherwise copies from an installed OpenCode Rune, or downloads the
@@ -351,6 +354,8 @@ if (-not $SkipRegister) { Register-Plugin }
 if ($Smoke) { Invoke-Smoke }
 
 Write-Host ''
+Write-Host 'OpenCode Infinite - original project by jeko (jeko1107): https://gitlab.com/jekooo/opencode-infinite'
+Write-Host 'This plugin fork is maintained by Udder664; the original author is not responsible for changes in it.'
 Write-Host "Plugin ready: $pluginDir" -ForegroundColor Green
 Write-Host 'In OpenCode, run /infinite status or /infinite new-ip inside a chat.'
 Write-Host 'Restart OpenCode if it was already running before this install.'

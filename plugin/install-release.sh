@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # One-command Linux x64 installer for an OpenCode Infinite plugin release.
 #
+# OpenCode Infinite - original project by jeko (jeko1107): https://gitlab.com/jekooo/opencode-infinite
+# This Linux plugin fork is maintained by Udder664; the original author is not responsible for
+# changes made in this fork.
+#
 #   1. resolves the latest plugin-v* GitHub release (or --version, or a local --archive),
 #   2. downloads opencode-infinite-plugin-<version>-linux-x64.tar.gz and verifies its SHA-256,
 #   3. installs OpenCode with its official installer when it is not already available,
@@ -34,6 +38,9 @@ updateHelpers=0
 usage() {
   cat <<'EOF'
 One-command Linux x64 installer for an OpenCode Infinite plugin release.
+
+OpenCode Infinite - original project by jeko (jeko1107): https://gitlab.com/jekooo/opencode-infinite
+This Linux plugin fork is maintained by Udder664; the original author is not responsible for changes in this fork.
 
 Usage:
   bash install-release.sh [--version X.Y.Z] [--dir PATH] [--run] [--smoke] [--skip-register]
@@ -342,5 +349,7 @@ step "Running ${installDir}/plugin/install.sh"
 bash "$installDir/plugin/install.sh" "${installArgs[@]}"
 
 echo
+echo 'OpenCode Infinite - original project by jeko (jeko1107): https://gitlab.com/jekooo/opencode-infinite'
+echo 'This Linux plugin fork is maintained by Udder664; the original author is not responsible for changes in it.'
 echo "Installation complete: $installDir"
 echo 'Restart OpenCode if it was already running, then run /infinite status in a chat.'

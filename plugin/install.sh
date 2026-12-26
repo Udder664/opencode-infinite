@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Installs the OpenCode Infinite plugin from this folder on Linux:
 #
+# OpenCode Infinite - original project by jeko (jeko1107): https://gitlab.com/jekooo/opencode-infinite
+# This Linux plugin fork is maintained by Udder664; the original author is not responsible for
+# changes made in this fork.
+#
 #   1. builds the Rust sidecar into plugin/sidecar/bin (uses cargo, skipped with --skip-build),
 #   2. builds the DeepAI native addon (deepai_machine_rs.node) with cargo when building,
 #   3. stages wireproxy, the Psiphon core and the Tor Expert Bundle beside the sidecar;
@@ -604,6 +608,8 @@ if [ "$smoke" = 1 ]; then
 fi
 
 echo
+echo 'OpenCode Infinite - original project by jeko (jeko1107): https://gitlab.com/jekooo/opencode-infinite'
+echo 'This Linux plugin fork is maintained by Udder664; the original author is not responsible for changes in it.'
 echo "Plugin ready: $pluginDir"
 echo 'In OpenCode, run /infinite status or /infinite new-ip inside a chat.'
 echo 'Restart OpenCode if it was already running before this install.'

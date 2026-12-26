@@ -68,6 +68,8 @@ jobs:
           Or download \`install-release.sh\` and run it with \`bash install-release.sh --run\`.
 
           The installer verifies the plugin archive SHA-256, installs OpenCode with its official installer when it is missing, and downloads Tor, wireproxy (WARP) and Psiphon from their official sources with checksum verification. Tor, wireproxy and Psiphon are not bundled in the plugin archive. Existing Infinite settings and OpenCode configuration are preserved.
+
+          Credits: OpenCode Infinite was originally created by jeko (jeko1107): https://gitlab.com/jekooo/opencode-infinite. This Linux plugin fork is maintained by Udder664; the original author is not responsible for changes made in this fork.
           EOF
           gh release create "$RELEASE_TAG" \
             "$archive" "$archive.sha256" \
