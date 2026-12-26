@@ -359,6 +359,32 @@ function Install-Wireproxy {
     }
 }
 
+function Save-PsiphonCore([string]$Uri, [string]$Path, [string]$Mode, [string]$Blob, [int64]$Size) {
+    Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $Path -TimeoutSec 180
+    if ($Mode -eq 'git-blob') {
+        $bytes = [IO.File]::ReadAllBytes($Path)
+        if ($bytes.Length -ne $Size) { throw "size mismatch: expected $Size, got $($bytes.Length)" }
+        if ($bytes.Length -lt 2 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { throw 'download is not a Windows PE binary' }
+        $header = [Text.Encoding]::ASCII.GetBytes("blob $($bytes.Length)`0")
+        $sha1 = [Security.Cryptography.SHA1]::Create()
+        try {
+            $buffer = New-Object IO.MemoryStream
+            $buffer.Write($header, 0, $header.Length)
+            $buffer.Write($bytes, 0, $bytes.Length)
+            $buffer.Position = 0
+            $hash = $sha1.ComputeHash($buffer)
+        } finally {
+            if ($buffer) { $buffer.Dispose() }
+            $sha1.Dispose()
+        }
+        $got = ([BitConverter]::ToString($hash) -replace '-', '').ToLowerInvariant()
+        if ($got -ne $Blob) { throw "git blob mismatch: expected $Blob, got $got" }
+    } else {
+        $have = Get-Sha256 $Path
+        if ($have -ne $PsiphonFallbackSha256) { throw "checksum mismatch ($have)" }
+    }
+}
+
 function Install-Psiphon {
     $target = Join-Path $binDir 'psiphon-tunnel-core.exe'
     if ((Test-Path -LiteralPath $target) -and -not $UpdateHelpers) {
@@ -387,33 +413,19 @@ function Install-Psiphon {
 
     $tmp = Join-Path $env:TEMP ('oc-infinite-psiphon-' + [guid]::NewGuid().ToString('N') + '.exe')
     try {
+        $downloaded = $false
         if ($mode -eq 'git-blob') {
-            Step "Downloading latest official psiphon-tunnel-core.exe (windows-i686, $($commit.Substring(0, [Math]::Min(12, $commit.Length))))"
-        } else {
-            Step 'Downloading official psiphon-tunnel-core.exe (windows-i686, pinned and verified)'
-        }
-        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $tmp -TimeoutSec 180
-        if ($mode -eq 'git-blob') {
-            $bytes = [IO.File]::ReadAllBytes($tmp)
-            if ($bytes.Length -ne $size) { throw "size mismatch: expected $size, got $($bytes.Length)" }
-            if ($bytes.Length -lt 2 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { throw 'download is not a Windows PE binary' }
-            $header = [Text.Encoding]::ASCII.GetBytes("blob $($bytes.Length)`0")
-            $sha1 = [Security.Cryptography.SHA1]::Create()
             try {
-                $buffer = New-Object IO.MemoryStream
-                $buffer.Write($header, 0, $header.Length)
-                $buffer.Write($bytes, 0, $bytes.Length)
-                $buffer.Position = 0
-                $hash = $sha1.ComputeHash($buffer)
-            } finally {
-                if ($buffer) { $buffer.Dispose() }
-                $sha1.Dispose()
+                Step "Downloading latest official psiphon-tunnel-core.exe (windows-i686, $($commit.Substring(0, [Math]::Min(12, $commit.Length))))"
+                Save-PsiphonCore $url $tmp 'git-blob' $blob $size
+                $downloaded = $true
+            } catch {
+                Warn "Could not download the latest psiphon-tunnel-core.exe ($($_.Exception.Message)); trying the pinned verified build."
             }
-            $got = ([BitConverter]::ToString($hash) -replace '-', '').ToLowerInvariant()
-            if ($got -ne $blob) { throw "git blob mismatch: expected $blob, got $got" }
-        } else {
-            $have = Get-Sha256 $tmp
-            if ($have -ne $PsiphonFallbackSha256) { throw "checksum mismatch ($have)" }
+        }
+        if (-not $downloaded) {
+            Step 'Downloading official psiphon-tunnel-core.exe (windows-i686, pinned and verified)'
+            Save-PsiphonCore $PsiphonFallbackUrl $tmp 'pinned' '' 0
         }
         Copy-Item -LiteralPath $tmp -Destination $target -Force
         Step "Psiphon core ready: $target"
