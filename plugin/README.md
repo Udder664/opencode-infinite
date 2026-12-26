@@ -4,6 +4,12 @@ The full OpenCode Infinite engine, UI and feature set as an installable OpenCode
 CLI/TUI, the server and OpenCode Desktop. No patched fork: install the plugin and OpenCode keeps
 its own UI plus every Infinite surface.
 
+## Credits and origin
+
+OpenCode Infinite was originally created by **jeko (jeko1107)** — [gitlab.com/jekooo/opencode-infinite](https://gitlab.com/jekooo/opencode-infinite). This Linux plugin fork is maintained by **Udder664**; the original author is not responsible for changes made in this fork.
+
+Other contributors include **Richard-NDC** (Rune desktop integration, shared recovery engine, provider fixes and releases) and **S1lent** (Windows terminal launcher).
+
 ```text
 infinite-sidecar.exe (Rust, plugin/sidecar)
   built from the vendored infinite-core + infinite-tokens engine
