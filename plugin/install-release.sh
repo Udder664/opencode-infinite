@@ -1,0 +1,346 @@
+#!/usr/bin/env bash
+# One-command Linux x64 installer for an OpenCode Infinite plugin release.
+#
+#   1. resolves the latest plugin-v* GitHub release (or --version, or a local --archive),
+#   2. downloads opencode-infinite-plugin-<version>-linux-x64.tar.gz and verifies its SHA-256,
+#   3. installs OpenCode with its official installer when it is not already available,
+#   4. extracts the plugin into ~/.local/share/opencode-infinite-plugin, keeping downloaded
+#      helper binaries across upgrades,
+#   5. runs plugin/install.sh --skip-build, which downloads Tor, WARP/wireproxy and Psiphon
+#      from their official sources when missing, seeds the default Infinite settings and
+#      registers the plugin in ~/.config/opencode/opencode.json.
+#
+# Usage:
+#   bash install-release.sh [--version X.Y.Z] [--dir PATH] [--run] [--smoke] [--skip-register]
+#                            [--skip-opencode] [--update-helpers] [--archive FILE] [--checksum FILE]
+#
+# Environment:
+#   OPENCODE_INFINITE_REPO=owner/repo   GitHub repository (default Udder664/opencode-infinite)
+#   GITHUB_TOKEN / GH_TOKEN             optional token for a private repository or API rate limits
+#   OPENCODE_INSTALL_URL                override the official OpenCode installer URL
+set -euo pipefail
+
+repo="${OPENCODE_INFINITE_REPO:-Udder664/opencode-infinite}"
+version=""
+installDir="${XDG_DATA_HOME:-$HOME/.local/share}/opencode-infinite-plugin"
+archivePath=""
+checksumPath=""
+runOpenCode=0
+smoke=0
+skipRegister=0
+skipOpenCode=0
+updateHelpers=0
+
+usage() {
+  cat <<'EOF'
+One-command Linux x64 installer for an OpenCode Infinite plugin release.
+
+Usage:
+  bash install-release.sh [--version X.Y.Z] [--dir PATH] [--run] [--smoke] [--skip-register]
+                          [--skip-opencode] [--update-helpers] [--archive FILE] [--checksum FILE]
+
+Environment:
+  OPENCODE_INFINITE_REPO=owner/repo   GitHub repository (default Udder664/opencode-infinite)
+  GITHUB_TOKEN / GH_TOKEN             optional token for a private repository or API rate limits
+  OPENCODE_INSTALL_URL                override the official OpenCode installer URL
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --version)
+      [ "$#" -ge 2 ] || { echo "error: --version needs a value" >&2; exit 2; }
+      version="$2"
+      shift 2
+      ;;
+    --dir)
+      [ "$#" -ge 2 ] || { echo "error: --dir needs a value" >&2; exit 2; }
+      installDir="$2"
+      shift 2
+      ;;
+    --archive)
+      [ "$#" -ge 2 ] || { echo "error: --archive needs a value" >&2; exit 2; }
+      archivePath="$2"
+      shift 2
+      ;;
+    --checksum)
+      [ "$#" -ge 2 ] || { echo "error: --checksum needs a value" >&2; exit 2; }
+      checksumPath="$2"
+      shift 2
+      ;;
+    --run) runOpenCode=1; shift ;;
+    --smoke) smoke=1; shift ;;
+    --skip-register) skipRegister=1; shift ;;
+    --skip-opencode) skipOpenCode=1; shift ;;
+    --update-helpers) updateHelpers=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "unknown option: $1 (try --help)" >&2; exit 2 ;;
+  esac
+done
+
+step() { printf '\033[36m==> %s\033[0m\n' "$*"; }
+warn() { printf 'warning: %s\n' "$*" >&2; }
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+[ "$(uname -s)" = "Linux" ] || die "this release installer supports Linux only"
+[ "$(uname -m)" = "x86_64" ] || die "this release supports Linux x86_64 only (detected $(uname -m))"
+for cmd in curl tar sha256sum python3; do
+  command -v "$cmd" >/dev/null 2>&1 || die "missing required command: $cmd"
+done
+
+case "$version" in
+  plugin-v*) version="${version#plugin-v}" ;;
+  v*) version="${version#v}" ;;
+esac
+
+work="$(mktemp -d)"
+stage=""
+old=""
+cleanup() {
+  rm -rf "$work"
+  if [ -n "$stage" ]; then rm -rf "$stage"; fi
+  if [ -n "$old" ]; then rm -rf "$old"; fi
+}
+trap cleanup EXIT
+
+githubToken="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+apiCurl() {
+  if [ -n "$githubToken" ]; then
+    curl -fsSL -H "Accept: application/vnd.github+json" -H "Authorization: Bearer $githubToken" "$@"
+  else
+    curl -fsSL -H "Accept: application/vnd.github+json" "$@"
+  fi
+}
+downloadAsset() {
+  local browserUrl="$1" apiUrl="$2" dest="$3"
+  if [ -n "$githubToken" ] && [ -n "$apiUrl" ]; then
+    curl -fsSL -H "Authorization: Bearer $githubToken" -H "Accept: application/octet-stream" -o "$dest" "$apiUrl"
+  else
+    curl -fsSL -o "$dest" "$browserUrl"
+  fi
+}
+verifySha256() {
+  local archive="$1" checksum="$2" name expected actual
+  name="$(basename "$archive")"
+  expected="$(awk -v f="$name" '$2 == f || $2 == "*" f { print $1; exit }' "$checksum")"
+  if [ -z "$expected" ]; then
+    die "no checksum entry for $name in $checksum"
+  fi
+  actual="$(sha256sum "$archive" | awk '{ print $1 }')"
+  if [ "$actual" != "$expected" ]; then
+    die "checksum mismatch for $name: expected $expected, got $actual"
+  fi
+}
+
+archiveName=""
+archiveBrowserUrl=""
+archiveApiUrl=""
+checksumName=""
+checksumBrowserUrl=""
+checksumApiUrl=""
+
+if [ -n "$archivePath" ]; then
+  [ -f "$archivePath" ] || die "archive not found: $archivePath"
+  archivePath="$(cd "$(dirname "$archivePath")" && pwd)/$(basename "$archivePath")"
+  archiveName="$(basename "$archivePath")"
+  if [ -n "$checksumPath" ]; then
+    [ -f "$checksumPath" ] || die "checksum file not found: $checksumPath"
+    checksumPath="$(cd "$(dirname "$checksumPath")" && pwd)/$(basename "$checksumPath")"
+  fi
+  step "Using local archive: $archivePath"
+else
+  if [ -n "$version" ]; then
+    step "Resolving plugin v${version} from github.com/${repo}"
+  else
+    step "Resolving the latest plugin-v* release from github.com/${repo}"
+  fi
+  releases="$work/releases.json"
+  if ! apiCurl -m 60 -o "$releases" "https://api.github.com/repos/${repo}/releases?per_page=100"; then
+    die "could not query GitHub releases for ${repo}. Check the repository name and network (for a private repository set GITHUB_TOKEN or GH_TOKEN)."
+  fi
+  info="$(python3 - "$releases" "$version" <<'PY'
+import json, sys
+path, wanted = sys.argv[1], sys.argv[2]
+try:
+    releases = json.load(open(path, encoding="utf-8"))
+except Exception as e:
+    print(f"ERR\tinvalid GitHub releases response: {e}")
+    raise SystemExit(0)
+if not isinstance(releases, list):
+    print("ERR\tGitHub releases response is not a list")
+    raise SystemExit(0)
+release = None
+for item in releases:
+    if item.get("draft"):
+        continue
+    tag = item.get("tag_name") or ""
+    if not tag.startswith("plugin-v"):
+        continue
+    if wanted and tag != "plugin-v" + wanted:
+        continue
+    if not wanted and item.get("prerelease"):
+        continue
+    release = item
+    break
+if release is None:
+    print("ERR\tno matching plugin-v* release was found")
+    raise SystemExit(0)
+tag = release.get("tag_name") or ""
+ver = tag[len("plugin-v"):]
+archive = f"opencode-infinite-plugin-{ver}-linux-x64.tar.gz"
+assets = release.get("assets") or []
+by_name = {a.get("name"): a for a in assets if isinstance(a, dict)}
+tar = by_name.get(archive)
+sha = by_name.get(archive + ".sha256")
+if not tar or not sha:
+    print(f"ERR\t{tag} does not publish {archive} and {archive}.sha256")
+    raise SystemExit(0)
+print("\t".join([
+    ver,
+    archive,
+    tar.get("browser_download_url") or "",
+    tar.get("url") or "",
+    archive + ".sha256",
+    sha.get("browser_download_url") or "",
+    sha.get("url") or "",
+]))
+PY
+)"
+  case "$info" in
+    ERR$'\t'*) die "${info#ERR$'\t'}" ;;
+    "") die "could not resolve a plugin-v* release" ;;
+  esac
+  IFS=$'\t' read -r version archiveName archiveBrowserUrl archiveApiUrl checksumName checksumBrowserUrl checksumApiUrl <<<"$info"
+  [ -n "$version" ] && [ -n "$archiveBrowserUrl" ] && [ -n "$checksumBrowserUrl" ] || die "release asset metadata is incomplete"
+
+  step "Downloading ${archiveName}"
+  mkdir -p "$work/release"
+  archivePath="$work/release/$archiveName"
+  checksumPath="$work/release/$checksumName"
+  if ! downloadAsset "$archiveBrowserUrl" "$archiveApiUrl" "$archivePath"; then
+    die "could not download ${archiveName}"
+  fi
+  if ! downloadAsset "$checksumBrowserUrl" "$checksumApiUrl" "$checksumPath"; then
+    die "could not download ${checksumName}"
+  fi
+fi
+
+if [ -n "$checksumPath" ]; then
+  verifySha256 "$archivePath" "$checksumPath"
+  step "SHA-256 verified: $archiveName"
+else
+  warn 'installing a local archive without --checksum; integrity was not verified'
+fi
+
+OPENCODE_BIN=""
+findOpenCode() {
+  local found
+  found="$(command -v opencode 2>/dev/null || true)"
+  if [ -n "$found" ] && [ -x "$found" ]; then
+    OPENCODE_BIN="$found"
+    return 0
+  fi
+  if [ -x "$HOME/.opencode/bin/opencode" ]; then
+    OPENCODE_BIN="$HOME/.opencode/bin/opencode"
+    export PATH="$HOME/.opencode/bin:$PATH"
+    return 0
+  fi
+  return 1
+}
+installOpenCode() {
+  if findOpenCode; then
+    step "OpenCode found: $OPENCODE_BIN"
+    return
+  fi
+  if [ "$skipOpenCode" = 1 ]; then
+    warn 'OpenCode was not found; skipping its installation (--skip-opencode)'
+    return
+  fi
+  step 'OpenCode not found; installing it with the official installer'
+  local url="${OPENCODE_INSTALL_URL:-https://opencode.ai/install}"
+  local script="$work/opencode-install.sh"
+  if ! curl -fsSL -m 120 -o "$script" "$url"; then
+    die "could not download the OpenCode installer from $url"
+  fi
+  if ! bash "$script"; then
+    die 'the OpenCode installer failed'
+  fi
+  if ! findOpenCode; then
+    die 'OpenCode was installed but its binary was not found on PATH or in ~/.opencode/bin'
+  fi
+  local installedVersion
+  installedVersion="$("$OPENCODE_BIN" --version 2>/dev/null | head -1 || true)"
+  step "OpenCode installed: ${OPENCODE_BIN}${installedVersion:+ ($installedVersion)}"
+}
+
+installOpenCode
+
+parent="$(dirname "$installDir")"
+base="$(basename "$installDir")"
+mkdir -p "$parent"
+stage="$parent/.${base}.new.$$"
+old="$parent/.${base}.old.$$"
+rm -rf "$stage" "$old"
+mkdir -p "$stage"
+step "Extracting ${archiveName} to ${installDir}"
+# The archive has one top-level directory; strip it so the layout is
+# <installDir>/plugin, <installDir>/agents and <installDir>/LICENSE.
+if ! tar -xzf "$archivePath" -C "$stage" --strip-components=1; then
+  die 'could not extract the release archive'
+fi
+[ -f "$stage/plugin/install.sh" ] || die 'release archive is missing plugin/install.sh'
+[ -x "$stage/plugin/sidecar/bin/infinite-sidecar" ] || die 'release archive is missing the prebuilt infinite-sidecar'
+[ -f "$stage/plugin/native/deepai-machine-rs/deepai_machine_rs.node" ] || die 'release archive is missing the prebuilt DeepAI addon'
+
+archiveVersion="$(python3 - "$stage/plugin/package.json" <<'PY'
+import json, sys
+try:
+    print(json.load(open(sys.argv[1], encoding="utf-8")).get("version") or "")
+except Exception:
+    print("")
+PY
+)"
+if [ -n "$version" ] && [ "$archiveVersion" != "$version" ]; then
+  die "release archive version is '${archiveVersion}', expected '${version}'"
+fi
+
+# Keep helper binaries already downloaded by a previous install. The archive only carries
+# the plugin sources, sidecar and DeepAI addon, so helpers are refreshed separately with
+# --update-helpers instead of being bundled into every plugin release.
+oldBin="$installDir/plugin/sidecar/bin"
+newBin="$stage/plugin/sidecar/bin"
+if [ -d "$oldBin" ]; then
+  mkdir -p "$newBin"
+  shopt -s nullglob
+  for item in "$oldBin"/wireproxy-linux-* "$oldBin/psiphon-tunnel-core" "$oldBin/tor" "$oldBin/data"; do
+    [ -e "$item" ] || continue
+    cp -a "$item" "$newBin/"
+  done
+  shopt -u nullglob
+fi
+
+if [ -e "$installDir" ]; then
+  if ! mv "$installDir" "$old"; then
+    die "could not move the previous install aside: $installDir"
+  fi
+fi
+if ! mv "$stage" "$installDir"; then
+  if [ -n "$old" ] && [ -e "$old" ]; then mv "$old" "$installDir" || true; fi
+  die "could not move the new release into $installDir"
+fi
+stage=""
+rm -rf "$old"
+old=""
+
+installArgs=(--skip-build)
+if [ "$smoke" = 1 ]; then installArgs+=(--smoke); fi
+if [ "$skipRegister" = 1 ]; then installArgs+=(--skip-register); fi
+if [ "$updateHelpers" = 1 ]; then installArgs+=(--update-helpers); fi
+if [ "$runOpenCode" = 1 ]; then installArgs+=(--run); fi
+
+step "Running ${installDir}/plugin/install.sh"
+bash "$installDir/plugin/install.sh" "${installArgs[@]}"
+
+echo
+echo "Installation complete: $installDir"
+echo 'Restart OpenCode if it was already running, then run /infinite status in a chat.'

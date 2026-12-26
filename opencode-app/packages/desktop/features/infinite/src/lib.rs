@@ -23,7 +23,7 @@ use rune::{Color, El, Key, KeyEvent, TextEdit, Tx};
 pub const OVERLAY_ID: &str = "dialog.infinite";
 
 pub const MODES: &[(&str, &str, &str)] = &[
-    ("AUTO", "Auto", "Tries WARP, Psiphon and Lantern in that order and uses the first that works. When a route runs out of clean IPs, moves to the next one."),
+    ("AUTO", "Auto", "Tries WARP, Psiphon, Tor and Lantern in that order and uses the first that works. When a route runs out of clean IPs, moves to the next one."),
     ("WARP", "WARP", "Cloudflare WARP tunnel, built into OpenCode."),
     ("TOR", "Tor", "Tor network. Changes exit node on rotation."),
     ("PROXY", "Proxy", "Your proxy list, or the free list when empty."),

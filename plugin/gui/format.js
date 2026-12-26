@@ -2,7 +2,7 @@
 // connection history labels. CommonJS, required by init/settings/status modules.
 
 const MODES = [
-    ["AUTO", "Auto", "Tries WARP, Psiphon and Lantern in that order and uses the first that works."],
+    ["AUTO", "Auto", "Tries WARP, Psiphon, Tor and Lantern in that order and uses the first that works."],
     ["WARP", "WARP", "Cloudflare WARP tunnel, built into OpenCode."],
     ["TOR", "Tor", "Tor network. Changes exit node on rotation."],
     ["PROXY", "Proxy", "Your proxy list, or the free list when empty."],

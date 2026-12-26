@@ -2415,10 +2415,10 @@ pub(crate) async fn rotate_until_answer_from(
     Ok(net)
 }
 
-/// Auto tries these in order; the first one that connects is the route.
-// Only routes whose new IP resets the free limit (live test, Dec 2026): Tor, URnetwork and the free
-// proxy list rotate but every exit answered "limit", so they stay out of Auto.
-pub const AUTO_ORDER: [&str; 3] = ["WARP", "PSIPHON", "LANTERN"];
+/// Auto tries these in order; the first one that connects is the route, and a spent route hands
+/// over to the next one. Tor is the last tunnel fallback: its exits often still answer "limit",
+/// but it can still find a clean address on networks where WARP and Psiphon cannot connect.
+pub const AUTO_ORDER: [&str; 4] = ["WARP", "PSIPHON", "TOR", "LANTERN"];
 
 /// Remembers whether the person picked Auto. Every explicit mode pick turns it off.
 pub fn set_auto_route(on: bool) -> Result<Value, String> {
@@ -2990,6 +2990,11 @@ mod tests {
         limit_session, lock, lock_holder, mode_port, next_switch_ticket, now_ms, parse_socks,
         plan_switch, st, switch_ticket, take_cut_ticket, find_trailing_barren_resume_id, unlock_epoch,
     };
+
+    #[test]
+    fn auto_uses_tor_after_warp_and_psiphon() {
+        assert_eq!(super::AUTO_ORDER, ["WARP", "PSIPHON", "TOR", "LANTERN"]);
+    }
 
     #[test]
     fn auto_hands_over_a_spent_route_to_the_next_one() {
