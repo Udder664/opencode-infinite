@@ -1674,6 +1674,30 @@ export default Plugin.define({
               tone: current?.rotating ? "warn" : "off",
             }),
             menuOption({
+              title: "Tokens",
+              value: "tokens",
+              category: "Usage",
+              description: "Token totals, limits and exit health",
+              footer: "usage",
+              tone: "info",
+            }),
+            menuOption({
+              title: "Dashboard",
+              value: "dashboard",
+              category: "Usage",
+              description: "Token summary, recovery times and exit rates",
+              footer: "summary",
+              tone: "info",
+            }),
+            menuOption({
+              title: "Export",
+              value: "export",
+              category: "Usage",
+              description: "JSON export of token and connection stats",
+              footer: "json",
+              tone: "info",
+            }),
+            menuOption({
               title: "Settings",
               value: "settings",
               category: "Settings",
@@ -1730,6 +1754,7 @@ export default Plugin.define({
         else if (picked === "fix") await runSlash("fix")
         else if (picked === "check") await runSlash("check")
         else if (picked === "stop") await runSlash("stop")
+        else if (picked === "tokens" || picked === "dashboard" || picked === "export") await runSlash(picked)
         return
       }
     }
@@ -2117,6 +2142,30 @@ export default Plugin.define({
           group: "Infinite",
           palette: true,
           run: () => runSlash("diagnostics"),
+        },
+        {
+          id: "opencode.infinite.tokens",
+          title: "Infinite: tokens",
+          description: "Token totals, limit events and exit health",
+          group: "Infinite",
+          palette: true,
+          run: () => runSlash("tokens"),
+        },
+        {
+          id: "opencode.infinite.dashboard",
+          title: "Infinite: dashboard",
+          description: "Token summary, recovery times and exit rates",
+          group: "Infinite",
+          palette: true,
+          run: () => runSlash("dashboard"),
+        },
+        {
+          id: "opencode.infinite.export",
+          title: "Infinite: export",
+          description: "JSON export of tokens, history and exit stats",
+          group: "Infinite",
+          palette: true,
+          run: () => runSlash("export"),
         },
       ],
     }))
