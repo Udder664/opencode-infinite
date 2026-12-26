@@ -343,6 +343,15 @@ function Invoke-Smoke {
     }
 }
 
+function Stop-RunningSidecar {
+    $running = @(Get-Process -Name 'infinite-sidecar' -ErrorAction SilentlyContinue)
+    if ($running.Count -gt 0) {
+        $pids = ($running | ForEach-Object { $_.Id }) -join ', '
+        Step "Stopping running sidecar (pid: $pids); the next OpenCode start will load the installed build"
+        $running | Stop-Process -Force -ErrorAction SilentlyContinue
+    }
+}
+
 Install-Sidecar
 Install-Wireproxy
 Install-Tor
@@ -351,6 +360,7 @@ Install-Psiphon
 Install-Agents
 Check-NativeAddon
 if (-not $SkipRegister) { Register-Plugin }
+Stop-RunningSidecar
 if ($Smoke) { Invoke-Smoke }
 
 Write-Host ''

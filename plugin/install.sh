@@ -74,6 +74,56 @@ replaceFile() {
   mv -f "$tmp" "$dest"
 }
 
+# Stop any running sidecar after the new files are staged so the next OpenCode launch loads
+# the installed build. Linux /proc is used so lsof/pkill are not required.
+stopRunningSidecar() {
+  local stopped
+  stopped="$(python3 - <<'PY'
+import os, signal, time
+
+pids = []
+try:
+    entries = os.listdir("/proc")
+except OSError:
+    entries = []
+for entry in entries:
+    if not entry.isdigit():
+        continue
+    pid = int(entry)
+    if pid == os.getpid():
+        continue
+    try:
+        exe = os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        continue
+    if exe.endswith(" (deleted)"):
+        exe = exe[:-10]
+    if os.path.basename(exe) == "infinite-sidecar":
+        pids.append(pid)
+
+for pid in pids:
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+deadline = time.time() + 3
+alive = list(pids)
+while alive and time.time() < deadline:
+    time.sleep(0.1)
+    alive = [pid for pid in alive if os.path.exists(f"/proc/{pid}")]
+for pid in alive:
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+print(" ".join(str(pid) for pid in pids))
+PY
+)"
+  if [ -n "$stopped" ]; then
+    step "Stopped running sidecar (pid: $stopped); the next OpenCode start will load the installed build"
+  fi
+}
+
 arch() {
   case "$(uname -m)" in
     x86_64|amd64) echo amd64 ;;
@@ -603,6 +653,7 @@ if [ "$skipRegister" = 0 ]; then
   seedDefaultConfig
   registerPlugin
 fi
+stopRunningSidecar
 if [ "$smoke" = 1 ]; then
   invokeSmoke
 fi
