@@ -701,7 +701,7 @@ fn send_locked(tx: &mpsc::Sender<WorkerMsg>, waker: &Option<Waker>, generation: 
     );
 }
 
-/// Auto lives in the engine, shared with the Electron app: WARP, Psiphon, Lantern, in that order,
+/// Auto lives in the engine, shared with the Electron app: WARP, Psiphon, Tor, Lantern, in that order,
 /// and Direct when none connects. `prefix` (a failed pick's message) goes before Auto's answer.
 async fn send_auto(tx: &mpsc::Sender<WorkerMsg>, waker: &Option<Waker>, generation: u64, prefix: String) {
     let v = infinite_core::engine::auto_connect().await.unwrap_or(Value::Null);

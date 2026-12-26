@@ -70,7 +70,7 @@ function statTile(ui, key, label, value, hint) {
 }
 
 const ROUTE_INFO = {
-    AUTO: ["Auto", "Tries WARP, public proxies and Tor in order; moves on when a route runs out of clean IPs."],
+    AUTO: ["Auto", "Tries WARP, Psiphon, Tor and Lantern in order; moves on when a route runs out of clean IPs."],
     WARP: ["WARP", "Cloudflare WARP tunnel, built into OpenCode."],
     TOR: ["Tor", "Tor network. Changes exit node on rotation."],
     PROXY: ["Proxy", "Your proxy list, or the free list when empty."],

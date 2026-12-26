@@ -88,7 +88,7 @@ const MODES: {
   tone: "on" | "off" | "info" | "warn"
   description: string
 }[] = [
-  { id: "AUTO", label: "Auto", category: "Automatic", footer: "recommended", tone: "on", description: "WARP, proxies and Tor in order" },
+  { id: "AUTO", label: "Auto", category: "Automatic", footer: "recommended", tone: "on", description: "WARP, Psiphon, Tor and Lantern in order" },
   { id: "WARP", label: "WARP", category: "Tunnels", footer: "built-in", tone: "on", description: "Cloudflare WARP tunnel" },
   { id: "TOR", label: "Tor", category: "Tunnels", footer: "built-in", tone: "on", description: "Private Tor network" },
   { id: "PROXY", label: "Proxy", category: "Proxies", footer: "proxy list", tone: "info", description: "Your proxies or the free list" },
