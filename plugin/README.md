@@ -74,13 +74,17 @@ bash install.sh --run          # same, then starts opencode
 ```
 
 `install.sh` mirrors the Windows installer: it needs Rust (`rustup`, edition 2024 needs Rust >= 1.85) when
-building, uses a `wireproxy` binary already on PATH or downloads the pinned v1.1.3 Linux build with its
+building, builds the DeepAI native addon (`native/deepai-machine-rs` -> `deepai_machine_rs.node`; if Cargo is
+missing, the build fails or `--skip-build` is used, it warns and DeepAI falls back to the random machine id
+without the attribution headers), uses a `wireproxy` binary already on PATH or downloads the pinned v1.1.3 Linux build with its
 SHA-256 checked, downloads the official `psiphon-tunnel-core` Linux x86_64 build (pinned commit and SHA-256
 verified) into `plugin/sidecar/bin/psiphon-tunnel-core`, and uses the system Tor (`tor` in PATH or
 `/usr/bin/tor`). If the Psiphon download fails or the checksum does not match, `install.sh` warns and keeps
 going; `PSIPHON` then reports as unavailable until the core is placed there or `OPENCODE_PSIPHON_CORE` points
 at one. Options: `--skip-build` uses an existing `plugin/sidecar/bin/infinite-sidecar`, `--skip-register` only
-stages binaries, `--smoke` checks the sidecar control API first.
+stages binaries, `--smoke` checks the sidecar control API first. Binaries are replaced by an atomic rename, so
+`install.sh` can upgrade a sidecar or helper that is still running; restart OpenCode afterwards to load the new
+build.
 
 The TUI half (`src/tui.tsx`) loads automatically in the OpenCode CLI/TUI: footer and sidebar status, the
 `/infinite` main menu, mode picker, history, diagnostics, and menu-driven editors for settings, providers,
@@ -131,6 +135,7 @@ The config backup is written once as `opencode.json.bak-opencode-infinite`.
 `/infinite` with no arguments opens the TUI main menu:
 
 - **Connection**: Status, New exit IP, Connection mode, Fix connection, Check exit IP, Stop rotation
+- **Usage**: Tokens, Dashboard, Export
 - **Settings**: Settings, Providers, Auto JB, Personalization
 
 Inside **Settings** are Rotation & retries, WARP & hardening, Proxies & routes, Personalization and
