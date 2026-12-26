@@ -155,6 +155,8 @@ jobs:
     needs: [linux-x64, windows-x64]
     runs-on: ubuntu-22.04
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: dist/release
@@ -196,5 +198,6 @@ jobs:
           Credits: OpenCode Infinite was originally created by jeko (jeko1107): https://gitlab.com/jekooo/opencode-infinite. This plugin fork is maintained by Udder664; the original author is not responsible for changes made in this fork. The Windows installer uses kitty (win-kitty, https://github.com/ecstra/win-kitty), an unofficial native Windows 11 port by ecstra of kitty by Kovid Goyal (GPLv3); the kitty installer is downloaded from its official GitHub release with SHA-256 verification, not bundled.""")
           PY
           gh release create "$RELEASE_TAG" dist/release/* \
+            --repo "$GITHUB_REPOSITORY" \
             --title "OpenCode Infinite plugin v${version}" \
             --notes-file "$notes"
