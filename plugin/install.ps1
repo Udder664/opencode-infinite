@@ -252,12 +252,31 @@ function Install-NativeAddon {
         }
     }
     if (Test-Path -LiteralPath $target -PathType Leaf) {
-        if (Get-Command node -ErrorAction SilentlyContinue) {
-            & node -e 'const a=require(process.argv[1]); if (typeof a.headers!=="function"||typeof a.rotate!=="function") process.exit(1)' (Join-Path $dir 'index.cjs') *> $null
-            if ($LASTEXITCODE -eq 0) {
+        $node = Get-Command node -ErrorAction SilentlyContinue
+        if ($node) {
+            # Native commands that write to stderr abort the script under ErrorActionPreference=Stop
+            # in Windows PowerShell 5.1, so run the check with Continue and capture its diagnostics.
+            $previousEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            $nodeOutput = ''
+            try {
+                $nodeOutput = (& $node.Source -e 'const a=require(process.argv[1]); if (typeof a.headers!=="function"||typeof a.rotate!=="function") process.exit(1)' (Join-Path $dir 'index.cjs') 2>&1 | Out-String).Trim()
+                $nodeExit = $LASTEXITCODE
+            } catch {
+                $nodeExit = 1
+                $nodeOutput = $_.Exception.Message
+            } finally {
+                $ErrorActionPreference = $previousEap
+            }
+            if ($nodeExit -eq 0) {
                 Step "DeepAI native addon ready: $target"
             } else {
-                Warn "Node could not load the DeepAI native addon: $target"
+                Warn "Node could not load the DeepAI native addon: $target. DeepAI will use the fallback headers."
+                if ($nodeOutput) {
+                    foreach ($line in ($nodeOutput -split "`r?`n")) {
+                        if ($line.Trim()) { Write-Host "    $line" -ForegroundColor DarkGray }
+                    }
+                }
             }
         } else {
             Step "DeepAI native addon ready: $target"
