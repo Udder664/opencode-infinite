@@ -1,0 +1,77 @@
+name: Plugin release (Linux x64)
+
+on:
+  push:
+    tags:
+      - 'plugin-v*'
+
+permissions:
+  contents: write
+
+jobs:
+  linux-x64:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Validate shell scripts
+        run: bash -n plugin/install.sh plugin/install-release.sh ci/package-plugin-linux.sh
+
+      - name: Test engine auto order
+        run: cargo test --locked --manifest-path plugin/sidecar/vendor/infinite-core/Cargo.toml auto_
+
+      - name: Test sidecar
+        run: cargo test --locked --manifest-path plugin/sidecar/Cargo.toml
+
+      - name: Package Linux x64 plugin
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          version="${RELEASE_TAG#plugin-v}"
+          bash ci/package-plugin-linux.sh "$version"
+
+      - name: Check release archive
+        run: |
+          version="${GITHUB_REF_NAME#plugin-v}"
+          archive="dist/release/opencode-infinite-plugin-${version}-linux-x64.tar.gz"
+          test -f "$archive"
+          test -f "$archive.sha256"
+          (cd dist/release && sha256sum -c "$(basename "$archive").sha256")
+          entries="$(tar -tzf "$archive")"
+          if printf '%s\n' "$entries" | grep -Eq 'plugin/sidecar/bin/(wireproxy|psiphon-tunnel-core|tor(/|$)|data(/|$))'; then
+            echo 'archive must not bundle Tor, wireproxy or Psiphon' >&2
+            exit 1
+          fi
+          printf '%s\n' "$entries" | grep -qx "opencode-infinite-plugin-${version}-linux-x64/LICENSE"
+          printf '%s\n' "$entries" | grep -qx "opencode-infinite-plugin-${version}-linux-x64/plugin/THIRD-PARTY-NOTICES.md"
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          version="${RELEASE_TAG#plugin-v}"
+          archive="dist/release/opencode-infinite-plugin-${version}-linux-x64.tar.gz"
+          notes="$RUNNER_TEMP/plugin-release-notes.md"
+          cat > "$notes" <<EOF
+          Linux x86_64 installer for OpenCode Infinite plugin v${version}.
+
+          One-line install:
+
+          \`\`\`bash
+          curl -fsSL -o /tmp/opencode-infinite-install.sh https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/plugin/install-release.sh && bash /tmp/opencode-infinite-install.sh --run
+          \`\`\`
+
+          Or download \`install-release.sh\` and run it with \`bash install-release.sh --run\`.
+
+          The installer verifies the plugin archive SHA-256, installs OpenCode with its official installer when it is missing, and downloads Tor, wireproxy (WARP) and Psiphon from their official sources with checksum verification. Tor, wireproxy and Psiphon are not bundled in the plugin archive. Existing Infinite settings and OpenCode configuration are preserved.
+          EOF
+          gh release create "$RELEASE_TAG" \
+            "$archive" "$archive.sha256" \
+            "dist/release/install-release.sh" \
+            "dist/release/THIRD-PARTY-NOTICES.md" \
+            --title "OpenCode Infinite plugin v${version}" \
+            --notes-file "$notes"

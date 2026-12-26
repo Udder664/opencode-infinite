@@ -65,26 +65,62 @@ Options:
 `install-release.ps1` also accepts `-Version <x.y.z>` and `-InstallDir <path>`; the default install
 folder is `%LOCALAPPDATA%\Programs\opencode-infinite-plugin`.
 
+### From a release (Linux x64, no Rust toolchain needed)
+
+```bash
+curl -fsSL -o /tmp/opencode-infinite-install.sh https://raw.githubusercontent.com/Udder664/opencode-infinite/main/plugin/install-release.sh && bash /tmp/opencode-infinite-install.sh --run
+```
+
+Downloading to a file before running keeps the terminal's standard input available for `--run` to
+start the interactive OpenCode TUI.
+
+The bootstrap resolves the latest `plugin-v*` GitHub release (or `--version <x.y.z>`), downloads
+`opencode-infinite-plugin-<version>-linux-x64.tar.gz` and its `.sha256`, verifies the archive, and
+installs the plugin in `~/.local/share/opencode-infinite-plugin`. If `opencode` is not already
+available, it installs OpenCode with the official installer (`https://opencode.ai/install`). It then
+runs `plugin/install.sh --skip-build`, which:
+
+- downloads wireproxy, Psiphon and the Tor Expert Bundle from their official sources into
+  `plugin/sidecar/bin` (checksum-verified, with a pinned fallback when a source cannot be resolved);
+  these helpers are not bundled in the plugin archive, so a plugin release does not need to be
+  republished when a helper updates,
+- creates `~/.config/opencode-infinite-plugin/infinite.json` with the default Infinite settings
+  (Auto: WARP -> Psiphon -> Tor -> Lantern, 20 attempts, rotate until it works, auto-resume goal)
+  only when no settings file exists yet; existing settings are preserved,
+- registers the plugin in `~/.config/opencode/opencode.json` and replaces an older repo-path
+  registration of this plugin instead of duplicating it.
+
+Options: `--version X.Y.Z`, `--dir PATH`, `--run`, `--smoke`, `--skip-register`,
+`--skip-opencode`, `--update-helpers`. `install-release.sh` also accepts `--archive FILE`
+(`--checksum FILE` optional) to install a local build. Set `OPENCODE_INFINITE_REPO=owner/repo` for a
+fork, and `GITHUB_TOKEN` or `GH_TOKEN` when the repository or its release assets are private.
+
 ### From a clone of this repository on Linux
 
 ```bash
 cd plugin
-bash install.sh --smoke        # builds the sidecar (cargo), stages wireproxy + Tor presets, registers the plugin
+bash install.sh --smoke        # builds the sidecar (cargo), downloads helpers, seeds config, registers the plugin
 bash install.sh --run          # same, then starts opencode
 ```
 
-`install.sh` mirrors the Windows installer: it needs Rust (`rustup`, edition 2024 needs Rust >= 1.85) when
-building, builds the DeepAI native addon (`native/deepai-machine-rs` -> `deepai_machine_rs.node`; if Cargo is
-missing, the build fails or `--skip-build` is used, it warns and DeepAI falls back to the random machine id
-without the attribution headers), uses a `wireproxy` binary already on PATH or downloads the pinned v1.1.3 Linux build with its
-SHA-256 checked, downloads the official `psiphon-tunnel-core` Linux x86_64 build (pinned commit and SHA-256
-verified) into `plugin/sidecar/bin/psiphon-tunnel-core`, and uses the system Tor (`tor` in PATH or
-`/usr/bin/tor`). If the Psiphon download fails or the checksum does not match, `install.sh` warns and keeps
-going; `PSIPHON` then reports as unavailable until the core is placed there or `OPENCODE_PSIPHON_CORE` points
-at one. Options: `--skip-build` uses an existing `plugin/sidecar/bin/infinite-sidecar`, `--skip-register` only
-stages binaries, `--smoke` checks the sidecar control API first. Binaries are replaced by an atomic rename, so
-`install.sh` can upgrade a sidecar or helper that is still running; restart OpenCode afterwards to load the new
-build.
+`install.sh` needs Rust (`rustup`, edition 2024 needs Rust >= 1.85) only when building from source.
+It builds the DeepAI native addon (`native/deepai-machine-rs` -> `deepai_machine_rs.node`; if Cargo
+is missing, the build fails or `--skip-build` is used, it warns and DeepAI falls back to the random
+machine id without the attribution headers). It uses a `wireproxy` binary already on PATH or
+downloads the latest official wireproxy release (falling back to pinned v1.1.3) with its SHA-256
+checked, downloads the latest official `psiphon-tunnel-core` Linux x86_64 build with its commit
+metadata verified (falling back to the pinned commit and SHA-256), and downloads the latest Tor
+Expert Bundle from `dist.torproject.org` with its published SHA-256 checked (falling back to pinned
+16.0.4) into `plugin/sidecar/bin/tor/tor` plus `plugin/sidecar/bin/data`. If a helper download fails
+or its checksum does not match, `install.sh` warns and keeps going; that mode then reports as
+unavailable until the helper is placed there or its override variable points at one
+(`OPENCODE_PSIPHON_CORE`, etc.).
+
+Options: `--skip-build` uses an existing `plugin/sidecar/bin/infinite-sidecar`, `--skip-register`
+only stages binaries, `--smoke` checks the sidecar control API first, and `--update-helpers`
+re-downloads helpers that are already present. Binaries are replaced by an atomic rename, so
+`install.sh` can upgrade a sidecar or helper that is still running; restart OpenCode afterwards to
+load the new build.
 
 The TUI half (`src/tui.tsx`) loads automatically in the OpenCode CLI/TUI: footer and sidebar status, the
 `/infinite` main menu, mode picker, history, diagnostics, and menu-driven editors for settings, providers,
@@ -120,8 +156,8 @@ The config backup is written once as `opencode.json.bak-opencode-infinite`.
 
 ## Modes
 
-- `AUTO`: first working route across WARP, public proxies, Tor and the other configured routes;
-  moving on when a route runs out of clean exits. Default on a fresh state.
+- `AUTO`: WARP, Psiphon, Tor and Lantern in order; the first that connects is the route and a
+  spent route hands over to the next one. Default on a fresh state.
 - `WARP`: built-in Cloudflare WARP tunnel, or the Cloudflare app when selected in Advanced.
 - `TOR`: private Tor daemon on loopback (`SocksPort 19050`, `ControlPort 19051`).
 - `PROXY`: your proxy list, or the public list when empty; optional Change-IP URL.
