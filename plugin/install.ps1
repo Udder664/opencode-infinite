@@ -259,8 +259,11 @@ function Install-NativeAddon {
             $previousEap = $ErrorActionPreference
             $ErrorActionPreference = 'Continue'
             $nodeOutput = ''
+            # Use single quotes inside the JavaScript: Windows PowerShell 5.1 strips embedded
+            # double quotes from native command arguments.
+            $nodeCheck = "const a=require(process.argv[1]); if(typeof a.headers!=='function'||typeof a.rotate!=='function') process.exit(1)"
             try {
-                $nodeOutput = (& $node.Source -e 'const a=require(process.argv[1]); if (typeof a.headers!=="function"||typeof a.rotate!=="function") process.exit(1)' (Join-Path $dir 'index.cjs') 2>&1 | Out-String).Trim()
+                $nodeOutput = (& $node.Source -e $nodeCheck (Join-Path $dir 'index.cjs') 2>&1 | Out-String).Trim()
                 $nodeExit = $LASTEXITCODE
             } catch {
                 $nodeExit = 1
