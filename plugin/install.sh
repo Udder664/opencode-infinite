@@ -2,12 +2,13 @@
 # Installs the OpenCode Infinite plugin from this folder on Linux:
 #
 #   1. builds the Rust sidecar into plugin/sidecar/bin (uses cargo),
-#   2. stages wireproxy-linux-<arch> beside it (uses a prebuilt copy or downloads the pinned,
+#   2. builds the DeepAI native addon (deepai_machine_rs.node) with cargo when building,
+#   3. stages wireproxy-linux-<arch> beside it (uses a prebuilt copy or downloads the pinned,
 #      checksum-verified release), downloads the pinned, checksum-verified Psiphon Linux core
 #      and checks that Tor is available,
-#   3. stages the Auto JB presets from ../agents,
-#   4. adds this plugin folder to the global opencode.json without touching any other setting,
-#   5. with --run, starts `opencode`; with --smoke, checks the local sidecar control API first.
+#   4. stages the Auto JB presets from ../agents,
+#   5. adds this plugin folder to the global opencode.json without touching any other setting,
+#   6. with --run, starts `opencode`; with --smoke, checks the local sidecar control API first.
 #
 # Usage:
 #   bash plugin/install.sh [--run] [--smoke] [--skip-build] [--skip-register]
@@ -29,7 +30,7 @@ for arg in "$@"; do
     --skip-build) skipBuild=1 ;;
     --skip-register) skipRegister=1 ;;
     -h|--help)
-      sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) echo "unknown option: $arg (try --help)" >&2; exit 2 ;;
@@ -38,6 +39,15 @@ done
 
 step() { printf '\033[36m==> %s\033[0m\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+# Replace a binary in one rename so a running sidecar or helper keeps its old inode
+# instead of failing with "Text file busy" while the installer upgrades it.
+replaceFile() {
+  local src="$1" dest="$2" mode="${3:-755}" tmp
+  tmp="${dest}.new.$$"
+  install -m "$mode" "$src" "$tmp"
+  mv -f "$tmp" "$dest"
+}
 
 arch() {
   case "$(uname -m)" in
@@ -67,10 +77,53 @@ installSidecar() {
     step 'Building the Rust sidecar (cargo build --release --locked)'
     cargo build --release --locked --manifest-path "$sidecarDir/Cargo.toml"
     mkdir -p "$binDir"
-    cp "$sidecarDir/target/release/infinite-sidecar" "$binary"
-    chmod +x "$binary"
+    replaceFile "$sidecarDir/target/release/infinite-sidecar" "$binary"
   fi
   [ -x "$binary" ] || die "sidecar binary missing: $binary"
+}
+
+installNativeAddon() {
+  local dir="$pluginDir/native/deepai-machine-rs"
+  local target="$dir/deepai_machine_rs.node"
+  [ -f "$dir/Cargo.toml" ] || return 0
+  local needBuild=0
+  if [ ! -f "$target" ]; then
+    needBuild=1
+  elif [ -n "$(find "$dir/src" "$dir/Cargo.toml" "$dir/Cargo.lock" "$dir/build.rs" -newer "$target" -print -quit 2>/dev/null)" ]; then
+    needBuild=1
+  fi
+  if [ "$needBuild" = 1 ]; then
+    if [ "$skipBuild" = 1 ]; then
+      if [ ! -f "$target" ]; then
+        echo 'warning: DeepAI native addon not built (--skip-build); DeepAI will use the fallback headers.' >&2
+      fi
+      return 0
+    fi
+    if ! command -v cargo >/dev/null 2>&1; then
+      echo 'warning: cargo not found; skipping the DeepAI native addon. DeepAI will use the fallback headers.' >&2
+      return 0
+    fi
+    step 'Building the DeepAI native addon (cargo build --release --locked)'
+    if ! cargo build --release --locked --manifest-path "$dir/Cargo.toml"; then
+      echo 'warning: DeepAI native addon build failed; DeepAI will use the fallback headers.' >&2
+      return 0
+    fi
+    local built="$dir/target/release/libdeepai_machine_rs.so"
+    if [ ! -f "$built" ]; then
+      echo "warning: DeepAI native addon artifact missing: $built" >&2
+      return 0
+    fi
+    replaceFile "$built" "$target"
+  fi
+  if command -v node >/dev/null 2>&1; then
+    if node -e 'const a=require(process.argv[1]); if (typeof a.headers!=="function"||typeof a.rotate!=="function") process.exit(1)' "$dir/index.cjs" >/dev/null 2>&1; then
+      step "DeepAI native addon ready: $target"
+    else
+      echo "warning: Node could not load the DeepAI native addon: $target" >&2
+    fi
+  else
+    step "DeepAI native addon ready: $target"
+  fi
 }
 
 installWireproxy() {
@@ -80,7 +133,8 @@ installWireproxy() {
   found="$(command -v wireproxy 2>/dev/null || true)"
   if [ -n "$found" ] && [ -x "$found" ]; then
     step "Copying wireproxy from $found"
-    install -m 755 "$found" "$target"
+    mkdir -p "$binDir"
+    replaceFile "$found" "$target"
     return
   fi
   local a url sum tmp
@@ -96,7 +150,8 @@ installWireproxy() {
   curl -fsSL -m 120 -o "$tmp/wireproxy.tar.gz" "$url"
   printf '%s  %s\n' "$sum" "$tmp/wireproxy.tar.gz" | sha256sum -c - >/dev/null
   tar -xzf "$tmp/wireproxy.tar.gz" -C "$tmp" wireproxy
-  install -m 755 "$tmp/wireproxy" "$target"
+  mkdir -p "$binDir"
+  replaceFile "$tmp/wireproxy" "$target"
 }
 
 installPsiphon() {
@@ -125,7 +180,7 @@ installPsiphon() {
     echo "warning: psiphon-tunnel-core checksum mismatch ($have); skipping install" >&2
     return
   fi
-  install -m 755 "$tmp/psiphon-tunnel-core" "$target"
+  replaceFile "$tmp/psiphon-tunnel-core" "$target"
 }
 
 installTor() {
@@ -253,6 +308,7 @@ PY
 }
 
 installSidecar
+installNativeAddon
 installWireproxy
 installPsiphon
 installTor
