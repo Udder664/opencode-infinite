@@ -20,7 +20,6 @@ const API = (process.env.GITLAB_API_URL || "https://gitlab.com/api/v4").replace(
 const OBSOLETE_PREFIXES = ["plugin/sidecar/bin/tor/pluggable_transports/"];
 const REQUIRED_BINARIES = [
     "plugin/sidecar/bin/infinite-sidecar.exe",
-    "plugin/sidecar/bin/wireproxy.exe",
     "plugin/sidecar/bin/tor/tor.exe",
     "plugin/sidecar/bin/psiphon-tunnel-core.exe",
     "plugin/native/deepai-machine-rs/deepai_machine_rs.node",
@@ -149,7 +148,7 @@ async function main() {
             throw new Error(
                 `missing required binaries:\n${list}\n` +
                 `they are git-ignored build/staging artifacts: run plugin/install.ps1 (builds the sidecar, ` +
-                `stages wireproxy/tor/psiphon) and build the native addon first, or pass --allow-missing-binaries to pack anyway.`,
+                `stages tor/psiphon; WARP is built into the sidecar) and build the native addon first, or pass --allow-missing-binaries to pack anyway.`,
             );
         }
         console.error(`warning: packing without:\n${list}`);

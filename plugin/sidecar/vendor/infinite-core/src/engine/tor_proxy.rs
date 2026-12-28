@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
-use super::net::{drop_tunnels, on_path, parse_trace_field, run_clean_async, spawn_socks_bridge};
-use super::warp::kill_lingering;
+use super::net::{
+    drop_tunnels, kill_lingering, on_path, parse_trace_field, run_clean_async, spawn_socks_bridge,
+};
 use super::{
     LISTS, SOCKS_HTTP, TOR_CONTROL, TOR_HTTP, TOR_SOCKS, TRACE, fetch_list, format_socks,
     is_burned, load_saved, now_ms, parse_socks, pinned, proxy_key, save_saved, st, state_dir,

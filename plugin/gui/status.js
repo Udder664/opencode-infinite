@@ -88,25 +88,12 @@ function routeReadiness(id, status, options) {
     if (id === "NONE") return { ready: true, detail: "Direct connection, no proxy." };
     if (id === "AUTO") return { ready: true, detail: ROUTE_INFO.AUTO[1] };
     if (id === "WARP") {
-        const declared = options.warpEngine;
-        const engine = declared === "builtin" || declared === "client" ? declared : "auto";
-        const builtinReady = !!routes && routes.wireproxy === true;
-        const clientReady = !!status && status.warp === true;
-        const ready = engine === "builtin" ? builtinReady
-            : engine === "client" ? clientReady
-            : builtinReady || clientReady;
-        const engineLabel = engine === "auto"
-            ? "Automatic (Cloudflare app or built-in tunnel)"
-            : engine === "client" ? "Cloudflare app" : "Built-in tunnel";
+        const ready = !!routes && routes.warp === true;
         return {
             ready,
             detail: ready
-                ? `Engine: ${engineLabel}`
-                : engine === "builtin"
-                  ? "Built-in tunnel (wireproxy) is missing; open Advanced to pick another engine."
-                  : engine === "client"
-                    ? "Cloudflare WARP app is not installed; install it or open Advanced to pick another engine."
-                    : "No WARP engine is available; install the Cloudflare app or check the built-in tunnel.",
+                ? "Built into OpenCode."
+                : "Built-in WARP tunnel is not available.",
         };
     }
     if (id === "TOR") {
@@ -176,7 +163,7 @@ function diagnosticsText(state, look) {
     } else {
         lines.push("sidecar: not answering on 127.0.0.1:18130");
     }
-    lines.push(`options: auto=${o.auto !== false} attempts=${o.attempts ?? 15} country=${o.country || "(any)"} warpEngine=${o.warpEngine || "auto"} warpStable=${!!o.warpStable} failClosed=${!!o.failClosed} chainProxiesViaWarp=${!!o.chainProxiesViaWarp} rotateForever=${!!o.rotateForever} autoResumeGoal=${!!o.autoResumeGoal}`);
+    lines.push(`options: auto=${o.auto !== false} attempts=${o.attempts ?? 15} country=${o.country || "(any)"} warpStable=${!!o.warpStable} failClosed=${!!o.failClosed} chainProxiesViaWarp=${!!o.chainProxiesViaWarp} rotateForever=${!!o.rotateForever} autoResumeGoal=${!!o.autoResumeGoal}`);
     lines.push(`look: showAllModes=${!!look.showAllModes} verboseStatus=${!!look.verboseStatus} winDictation=${!!look.winDictation}`);
     if (state.diagnostics) {
         lines.push("--- engine log ---");
@@ -383,7 +370,7 @@ function renderStatus(view, env, kind) {
         statLine(ui, "Rotating", s.rotating ? "yes" : "no"),
         statLine(ui, "Recovering", s.recovering ? "yes" : "no"),
         statLine(ui, "Gate", s.gate || "http://127.0.0.1:18120"),
-        statLine(ui, "WARP tunnel", s.warp_direct ? "ready" : "not available"),
+        statLine(ui, "WARP tunnel", s.warp ? "ready" : "not available"),
         statLine(ui, "Tor", s.tor ? "active" : "not active"),
     ];
 

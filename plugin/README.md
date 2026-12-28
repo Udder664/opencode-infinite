@@ -48,8 +48,8 @@ unchanged: `%LOCALAPPDATA%\Programs\opencode-infinite-plugin`, state in `%APPDAT
 ### From a release (Windows x64, no Rust toolchain needed)
 
 The release archive `opencode-infinite-plugin-<version>.zip` ships the plugin sources, the
-prebuilt `infinite-sidecar.exe`, the DeepAI native addon, and the helper binaries (`wireproxy.exe`,
-`tor.exe`, `psiphon-tunnel-core.exe`). The bootstrap installer resolves the
+prebuilt `infinite-sidecar.exe`, the DeepAI native addon, and the helper binaries (`tor.exe`,
+`psiphon-tunnel-core.exe`). The bootstrap installer resolves the
 latest `plugin-v*` release, checks the archive's SHA-256 against `SHA256SUMS` at the release tag,
 extracts to `%LOCALAPPDATA%\Programs\opencode-infinite-plugin` and runs
 `plugin\install.ps1 -SkipBuild`:
@@ -79,10 +79,11 @@ curl -fsSL https://gitlab.com/jekooo/opencode-infinite/-/raw/main/plugin/install
 ```
 
 The prebuilt sidecar is already newer than the shipped sources, so `install.ps1` skips the Cargo
-build (pass `-SkipBuild` to force it). Both scripts keep the bundled `wireproxy.exe`, `tor.exe`,
+build (pass `-SkipBuild` to force it). Both scripts keep the bundled `tor.exe`,
 `psiphon-tunnel-core.exe` and the Auto JB `agents\*.md` presets beside the
-sidecar; when a helper is missing (source installs), wireproxy and Tor are copied from an installed
+sidecar; when a helper is missing (source installs), Tor is copied from an installed
 OpenCode Rune or downloaded checksum-verified, and Psiphon is downloaded from its pinned release.
+The WARP tunnel is built into the sidecar; no external WARP binary is needed.
 The scripts add the plugin folder to
 `%USERPROFILE%\.config\opencode\opencode.json` without touching other settings, and with `-Run`
 start `opencode`.
@@ -143,7 +144,7 @@ The config backup is written once as `opencode.json.bak-opencode-infinite`.
 
 - `AUTO`: first working route across WARP, public proxies, Tor and the other configured routes;
   moving on when a route runs out of clean exits. Default on a fresh state.
-- `WARP`: built-in Cloudflare WARP tunnel, or the Cloudflare app when selected in Advanced.
+- `WARP`: Cloudflare WARP tunnel built into OpenCode.
 - `TOR`: private Tor daemon on loopback (`SocksPort 19050`, `ControlPort 19051`).
 - `PROXY`: your proxy list, or the public list when empty; optional Change-IP URL.
 - `SOCKS`: your SOCKS5 servers through a local bridge.
@@ -180,8 +181,8 @@ commands, `/infinite-settings`), not in OpenCode's Settings page. All fork tabs 
 - **Basic**: Advanced mode (show every connection mode), Auto-rotate, Exit country, Reinforced
   WARP, Auto-rotate attempts 15-50, Rotate until it works, Goal auto-resume, Recent connection
   changes, Restore defaults, Status detail, Voice dictation.
-- **Advanced**: WARP engine auto/builtin/client, Reinforced WARP, Fail closed, chain proxies via
-  WARP, proxy list, Change-IP URL, SOCKS5 servers, forget used exits, VPN locations.
+- **Advanced**: Reinforced WARP, Fail closed, chain proxies via WARP, proxy list, Change-IP URL,
+  SOCKS5 servers, forget used exits, VPN locations.
 - **Personalization**: look settings persisted through the plugin Store (colors, fonts, zoom,
   sounds, window opacity/size, background path/opacity/blur/fit, rainbow target, export/import).
   Host-owned fields are also written to OpenCode Rune's `infinite-look.json` through the sidecar
@@ -257,7 +258,7 @@ elsewhere, `INFINITE_STATE_DIR` overrides all three paths for tests):
 - `infinite.json`: options and spent exits
 - `infinite-tokens.json`: token totals reconciled from `opencode.db`
 - `infinite-history.json`: last 10 connection changes
-- `state.json`, `warp-direct.*`, `tor/`: route state, WARP profile/config/log, Tor config/data
+- `state.json`, `warp.*`, `tor/`: route state, WARP profile/config/log, Tor config/data
 
 ## Build manually
 
@@ -268,7 +269,7 @@ copy target\release\infinite-sidecar.exe bin\
 ```
 
 Environment overrides: `INFINITE_SIDECAR` (binary path), `INFINITE_STATE_DIR` (isolated state),
-`INFINITE_WIREPROXY`, `INFINITE_TOR`.
+`INFINITE_TOR`.
 
 ## Runtime refresh
 

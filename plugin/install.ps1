@@ -3,9 +3,9 @@
 Installs the OpenCode Infinite plugin from this folder:
 
   1. builds the Rust sidecar into plugin\sidecar\bin (uses cargo),
-  2. stages wireproxy.exe, tor.exe and psiphon-tunnel-core.exe beside it (uses the prebuilt copies
-     in a release archive; otherwise copies from an installed OpenCode Rune, or downloads the
-     pinned/verified release),
+  2. stages tor.exe and psiphon-tunnel-core.exe beside it (uses the prebuilt copies in a release
+     archive; otherwise copies from an installed OpenCode Rune, or downloads the pinned/verified
+     release),
   3. adds this plugin folder to the global opencode.json without touching any other setting,
   4. with -Run, starts `opencode`; with -Smoke, checks the local sidecar control API first.
 
@@ -41,45 +41,6 @@ function First-Existing([string[]]$Candidates) {
         if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
     }
     return $null
-}
-
-function Install-Wireproxy {
-    $target = Join-Path $binDir 'wireproxy.exe'
-    if (Test-Path -LiteralPath $target) { return }
-
-    $candidates = @()
-    if ($env:LOCALAPPDATA) {
-        $candidates += (Join-Path $env:LOCALAPPDATA 'Programs\OpenCode Rune\resources\bin\wireproxy.exe')
-        $portable = Join-Path $env:LOCALAPPDATA 'rune-opencode-portable'
-        if (Test-Path -LiteralPath $portable) {
-            foreach ($dir in (Get-ChildItem -LiteralPath $portable -Directory | Sort-Object Name -Descending)) {
-                $candidates += (Join-Path $dir.FullName 'resources\bin\wireproxy.exe')
-            }
-        }
-    }
-    $cmd = Get-Command wireproxy.exe -ErrorAction SilentlyContinue
-    if ($cmd) { $candidates += $cmd.Source }
-
-    $found = First-Existing $candidates
-    if ($found) {
-        Step "Staging wireproxy from $found"
-        Copy-Item -LiteralPath $found -Destination $target -Force
-        return
-    }
-
-    Step 'Downloading wireproxy 1.1.3 (verified)'
-    $url = 'https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_windows_amd64.tar.gz'
-    $want = 'bce041ea9fe0f8a3351301dcbe29cdf6a523bb25cf9c62f17ebb5699a8051d0f'
-    $archive = Join-Path $env:TEMP 'wireproxy_windows_amd64.tar.gz'
-    try {
-        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $archive -TimeoutSec 180
-        $have = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($have -ne $want) { throw "wireproxy archive checksum mismatch: $have" }
-        & $tarExe -xzf $archive -C $binDir wireproxy.exe
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $target)) { throw 'wireproxy.exe did not unpack' }
-    } finally {
-        Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue
-    }
 }
 
 function Install-Tor {
@@ -350,8 +311,8 @@ function Invoke-Smoke {
         if (-not $look.ok) { throw 'sidecar /look did not answer' }
         $saved = Invoke-RestMethod -Method Post -Uri "$control/look" -Headers $auth -ContentType 'application/json' -Body '{"bgOpacity":42}' -TimeoutSec 5
         if (-not $saved.ok -or $saved.look.bgOpacity -ne 42) { throw 'sidecar /look did not persist the test look' }
-        Write-Host ("sidecar: mode={0} active={1} ip={2} warp_tunnel={3} tokens_all={4} ip_buckets={5} history={6} auto={7} attempts={8} look={9}" -f `
-            $status.mode, $status.active, $status.ip, $status.warp_direct, $tokens.allTime.total, $tokens.ipCount, @($history.history).Count, $options.auto, $options.attempts, $look.path)
+        Write-Host ("sidecar: mode={0} active={1} ip={2} warp={3} tokens_all={4} ip_buckets={5} history={6} auto={7} attempts={8} look={9}" -f `
+            $status.mode, $status.active, $status.ip, $status.warp, $tokens.allTime.total, $tokens.ipCount, @($history.history).Count, $options.auto, $options.attempts, $look.path)
     } finally {
         try { Invoke-RestMethod -Method Post -Uri "$control/stop" -Headers $auth -TimeoutSec 10 | Out-Null } catch { }
         Start-Sleep -Milliseconds 300
@@ -364,7 +325,6 @@ function Invoke-Smoke {
 }
 
 Install-Sidecar
-Install-Wireproxy
 Install-Tor
 Install-Psiphon
 Install-Agents

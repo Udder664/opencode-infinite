@@ -14,7 +14,6 @@ describe("tui panel helpers", () => {
         recovering: false,
         burned: 2,
         warp: true,
-        warp_direct: true,
         tor: false,
         options: { auto: true, attempts: 30 },
       },

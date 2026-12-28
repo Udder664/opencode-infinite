@@ -436,22 +436,10 @@ function warpPage(view, env) {
     const opt = state.options || {};
     const busy = !!state.busy;
 
-    const engineDesc = [
-        ["auto", "Automatic", "Uses the Cloudflare app when installed, built-in tunnel otherwise."],
-        ["builtin", "Built into OpenCode", "Nothing to install: self-registered tunnel that rotates per request."],
-        ["client", "Cloudflare app", "Uses the installed WARP client proxy on port 40000 with built-in fallback."],
-    ];
-
     return ui.col({ key: "inf-tab-advanced", w: "full", gap: 22 }, [
         pageHead(ui, "inf-head-warp", "WARP & Routing",
-            "Choose the WARP backend and control how tunnel failures and chaining behave."),
-        group(ui, "inf-card-warp", "WARP engine", "", [
-            block(ui, "inf-warp-list", engineDesc.map(([val, title, hint]) =>
-                glass.glassSelectRow(ui, `inf-warp-${val}`, title, hint,
-                    (opt.warpEngine || "auto") === val,
-                    () => actions.saveOptions({ warpEngine: val }),
-                    _glassLook, _glassState),
-            )),
+            "Control WARP hardening, tunnel failures, and chaining. The WARP tunnel is built into OpenCode."),
+        group(ui, "inf-card-warp", "WARP", "", [
             toggleRow(ui, "inf-t-warp-stable", "Reinforced WARP for restrictive networks",
                 "Fixes WARP dropping on some Wi-Fi networks: more Cloudflare endpoints, safe MTU, and key recovery.",
                 !!opt.warpStable, (on) => actions.saveOptions({ warpStable: on }), busy),
