@@ -1,6 +1,4 @@
-# .bat/.cmd keep CRLF in the repo, so a raw download is byte-identical to the
-# file SHA256SUMS was made from, and cmd never reads an LF-only batch file.
-*.bat -text
-*.cmd -text
-*.sh text eol=lf
-SHA256SUMS text eol=lf
+# The plugin update manifest is signed byte-for-byte (plugin-update.json.sig). A checkout must
+# never rewrite its line endings: on Windows with core.autocrlf the signature stops verifying.
+plugin-update.json -text
+plugin-update.json.sig -text
