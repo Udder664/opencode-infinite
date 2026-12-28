@@ -10,6 +10,14 @@ Rotates through the built-in WARP tunnel, Tor or public proxies, and exposes
 
 ## Install
 
+Windows x64, Linux and macOS (see the platform matrix in [`plugin/README.md`](plugin/README.md#platform-support)).
+On Linux/macOS the release zip carries no prebuilt Unix sidecar yet, so `install.sh`
+builds it with cargo:
+
+```sh
+sh plugin/install.sh --run
+```
+
 Windows x64, no Rust toolchain needed:
 
 ```powershell

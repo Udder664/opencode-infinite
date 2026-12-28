@@ -13,7 +13,8 @@ desktop apps live frozen on the [`desktop`](../../-/tree/desktop) branch and are
 | `plugin/sidecar/` | `infinite-sidecar`: the Rust sidecar, plus the engine vendored in `vendor/infinite-core` and `vendor/infinite-tokens` |
 | `plugin/native/` | DeepAI native addon |
 | `plugin/test/` | bun tests |
-| `plugin/install.ps1`, `plugin/install-release.ps1` | installers (`-Run` starts opencode afterwards) |
+| `plugin/install.ps1`, `plugin/install-release.ps1` | Windows installers (`-Run` starts opencode afterwards) |
+| `plugin/install.sh`, `plugin/install-release.sh` | POSIX installers for Linux/macOS (`--run`, `--smoke`, `--skip-build`) |
 | `agents/` | `AGENTS.md` presets the installer ships |
 | `plugin-update.json`, `.sig` | signed auto-update manifest; fetched by the plugin from `main` |
 
@@ -29,6 +30,19 @@ A full source install (builds the sidecar in release mode and registers the plug
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\plugin\install.ps1 -Run
 ```
+
+On Linux/macOS the same steps run through the POSIX installers (install layout:
+`${XDG_DATA_HOME:-~/.local/share}/opencode-infinite-plugin`; state in
+`~/.config/opencode-infinite-plugin`):
+
+```sh
+sh plugin/install.sh --run            # or: sh plugin/install.sh --smoke
+cd plugin/sidecar && cargo test --locked && cargo build --release --locked
+```
+
+CI runs `bun test` and `cargo test --locked` on the Linux selfhosted runner, builds the
+Linux release sidecar on tags/web, and keeps a manual, `allow_failure` macOS job ready
+for when a `macos`-tagged runner exists.
 
 Both checks run in CI on merge requests (`bun test` and `cargo test --locked`).
 

@@ -28,6 +28,23 @@ Desktop GUI half (gui/plugin.toml + gui/init.js, CommonJS Psychoscript)
 
 ## Install
 
+### Platform support
+
+| Surface | Windows | Linux | macOS |
+|---|---|---|---|
+| Server / TUI (CLI) | tested live | tested live (CI + install smoke) | not tested live (no runner yet; CI job prepared) |
+| OpenCode Desktop GUI | tested live | updater via `/bin/sh` through the host Process service; panel untested live | same as Linux |
+| Sidecar (Rust) | prebuilt `.exe` in the release zip | `cargo build --release --locked`, or CI artifact | `cargo build` (unverified live) |
+| Installer | `install.ps1` / `install-release.ps1` | `install.sh` / `install-release.sh` | same scripts |
+| Updater | fixed PowerShell job | fixed POSIX `sh` job (same signed manifest + SHA-256 check) | same shell job |
+| Dictation (Win+H) | yes | no (Windows-only by design) | no |
+| Psiphon helper | staged (pinned, verified) | not staged: pinned helper is Windows-only, mode reports it missing | same |
+| DeepAI native addon | prebuilt `.node` ships in the zip | prebuilt is Windows-only; JS fallback shape is used | same |
+
+Unix install layout (one convention): `${XDG_DATA_HOME:-~/.local/share}/opencode-infinite-plugin`;
+state stays at `~/.config/opencode-infinite-plugin` (XDG), matching the sidecar. Windows is
+unchanged: `%LOCALAPPDATA%\Programs\opencode-infinite-plugin`, state in `%APPDATA%`.
+
 ### From a release (Windows x64, no Rust toolchain needed)
 
 The release archive `opencode-infinite-plugin-<version>.zip` ships the plugin sources, the
@@ -47,6 +64,18 @@ extract it and run:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\plugin\install.ps1 -Run
+```
+
+### Linux / macOS
+
+The release zip is packaged on Windows and carries no Unix sidecar yet, so the Unix
+bootstrap extracts it to `${XDG_DATA_HOME:-~/.local/share}/opencode-infinite-plugin`,
+verifies the SHA-256 against `SHA256SUMS` at the tag, and then builds the sidecar with
+cargo (`plugin/install.sh`); without cargo it stops with a clear error. From a clone:
+
+```sh
+sh plugin/install.sh --run        # add --smoke to check the sidecar control API first
+curl -fsSL https://gitlab.com/jekooo/opencode-infinite/-/raw/main/plugin/install-release.sh -o /tmp/oc-infinite-install.sh && sh /tmp/oc-infinite-install.sh --run
 ```
 
 The prebuilt sidecar is already newer than the shipped sources, so `install.ps1` skips the Cargo
@@ -74,12 +103,14 @@ release is announced by the signed `plugin-update.json` manifest on `main`, an *
 control appears to its right. The manifest is verified against the RSA-3072 public key compiled into
 `gui/update.js`; a missing or invalid signature hides the control. Clicking it opens a **Plugin
 update** dialog with the release notes from the GitLab releases API; its Install button starts a
-fixed PowerShell job that downloads the archive from the pinned GitLab package URL, verifies its
-SHA-256 against the signed manifest, stages the release in
-`%LOCALAPPDATA%\Programs\opencode-infinite-plugin\versions\<version>`, and runs the bundled
-`install.ps1 -SkipBuild` to switch the `opencode.json` registration. Restart OpenCode when the job
-finishes to load the new version. The private signing key is maintained offline and is not part of
-this repository; see `scripts/sign-update.mjs` and [docs/build.md](../docs/build.md#plugin-release).
+fixed updater job — PowerShell on Windows, POSIX `sh` on Linux/macOS — that downloads the archive
+from the pinned GitLab package URL, verifies its SHA-256 against the signed manifest, stages the
+release in `versions\<version>` under the install folder (`%LOCALAPPDATA%\Programs\opencode-infinite-plugin`
+on Windows, `${XDG_DATA_HOME:-~/.local/share}/opencode-infinite-plugin` on Unix), and runs the bundled
+installer (`install.ps1 -SkipBuild` / `install.sh [--skip-build]`) to switch the `opencode.json`
+registration. Restart OpenCode when the job finishes to load the new version. The private signing
+key is maintained offline and is not part of this repository; see `scripts/sign-update.mjs` and
+[docs/build.md](../docs/build.md#plugin-release).
 
 The TUI/CLI half offers the same flow without Desktop: at startup and every 6 hours it checks the
 same signed manifest in the background (silently, off the 4 s status poll), and the right-sidebar
