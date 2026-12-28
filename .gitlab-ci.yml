@@ -9,6 +9,7 @@ workflow:
 
 stages:
   - test
+  - build
 
 .plugin-test-rules: &plugin-test-rules
   rules:
@@ -47,3 +48,57 @@ stages:
   script:
     - cd plugin/sidecar
     - cargo test --locked
+
+# Linux release sidecar: the artifact install.sh expects when a release zip is
+# installed on Linux/macOS without a local Rust toolchain. Only on tags/web so
+# merge-request pipelines stay fast; artifacts ride the tag pipeline.
+"sidecar build linux":
+  stage: build
+  image: rust:1.100-bookworm
+  tags:
+    - selfhosted
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^plugin-v/
+    - if: $CI_PIPELINE_SOURCE == "web"
+  variables:
+    CARGO_HOME: $CI_PROJECT_DIR/.cargo-home
+    CARGO_TARGET_DIR: $CI_PROJECT_DIR/target
+    CARGO_TERM_COLOR: always
+  cache:
+    key: cargo-sidecar
+    paths:
+      - .cargo-home/registry/index
+      - .cargo-home/registry/cache
+      - .cargo-home/git/db
+      - target
+  script:
+    - cd plugin/sidecar
+    - cargo build --release --locked
+    - mkdir -p bin
+    - cp target/release/infinite-sidecar bin/infinite-sidecar
+    - chmod +x bin/infinite-sidecar
+  artifacts:
+    expire_in: 1 week
+    paths:
+      - plugin/sidecar/bin/infinite-sidecar
+
+# macOS: prepared, not runnable until a runner tagged `macos` exists. The job is
+# allow_failure and manual-only so it never breaks the current pipeline; run it
+# by hand (Web > Run pipeline > play) once such a runner is registered.
+"sidecar tests macos":
+  stage: test
+  tags:
+    - macos
+  allow_failure: true
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "web"
+      when: manual
+  variables:
+    CARGO_HOME: $CI_PROJECT_DIR/.cargo-home
+    CARGO_TARGET_DIR: $CI_PROJECT_DIR/target
+  script:
+    - cd plugin
+    - bun test
+    - cd sidecar
+    - cargo test --locked
+    - cargo build --release --locked
