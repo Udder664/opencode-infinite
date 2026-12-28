@@ -142,15 +142,6 @@ function Install-Tor {
     }
 }
 
-function Install-TorPluggableTransports {
-    $src = Join-Path (Split-Path -Parent $pluginDir) 'opencode-app\resources\tor\Tor\pluggable_transports'
-    $dst = Join-Path $binDir 'tor\pluggable_transports'
-    if (-not (Test-Path -LiteralPath $src -PathType Container)) { return }
-    New-Item -ItemType Directory -Force -Path $dst | Out-Null
-    Copy-Item -Path (Join-Path $src '*') -Destination $dst -Recurse -Force
-    Step "Staged Tor pluggable transports in $dst"
-}
-
 function Install-Psiphon {
     $target = Join-Path $binDir 'psiphon-tunnel-core.exe'
     if (Test-Path -LiteralPath $target) { return }
@@ -369,7 +360,6 @@ function Invoke-Smoke {
 Install-Sidecar
 Install-Wireproxy
 Install-Tor
-Install-TorPluggableTransports
 Install-Psiphon
 Install-Agents
 Check-NativeAddon
