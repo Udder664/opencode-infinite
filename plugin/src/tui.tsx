@@ -2,6 +2,13 @@ import { Plugin } from "@opencode/plugin/tui"
 import { createSignal, onCleanup } from "solid-js"
 import { controlHeaders } from "./control"
 import { panelLines, tokensText, type TokensPayload, type UsagePayloadLite } from "./panellines"
+import {
+  VERSION as PLUGIN_VERSION,
+  checkForUpdate,
+  fetchReleaseNotes,
+  startUpdate,
+  type UpdateCheck,
+} from "./update"
 
 const CONTROL = "http://127.0.0.1:18130"
 
@@ -141,6 +148,28 @@ export default Plugin.define({
   async setup(context) {
     const [status, setStatus] = createSignal<Status | null>(null)
     const [totalTokens, setTotalTokens] = createSignal<number | undefined>(undefined)
+    // Signed-manifest update state, cached in memory. Checked in the background at startup and
+    // every 6h (same cadence as Desktop, gui/init.js) — never on the 4s status poll, and silent
+    // on failure: a bad network or signature simply shows nothing.
+    const [updateInfo, setUpdateInfo] = createSignal<UpdateCheck | null>(null)
+    let updateChecking = false
+    const refreshUpdate = async (force = false) => {
+      if (updateChecking) return
+      const cached = updateInfo()
+      if (!force && cached) return
+      updateChecking = true
+      try {
+        const res = await checkForUpdate(fetch, PLUGIN_VERSION)
+        setUpdateInfo(res)
+      } catch {
+        // checkForUpdate already folds failures into { ok:false }; stay silent regardless.
+      } finally {
+        updateChecking = false
+      }
+    }
+    void refreshUpdate(true)
+    const updateTimer = setInterval(() => void refreshUpdate(true), 6 * 60 * 60 * 1000)
+    onCleanup(() => clearInterval(updateTimer))
 
     const poll = async () => {
       setStatus(await getStatus())
@@ -165,7 +194,7 @@ export default Plugin.define({
       render: () => (
         <box flexDirection="column" paddingLeft={1} paddingRight={1} paddingTop={1} paddingBottom={1} gap={0}>
           <text fg={context.theme.text.base}>Infinite</text>
-          {panelLines(status(), totalTokens()).map((line) => (
+          {panelLines(status(), totalTokens(), updateInfo()?.ok && updateInfo()?.available ? { available: true, version: (updateInfo() as { version: string }).version } : null).map((line) => (
             <text fg={context.theme.text.muted}>{line}</text>
           ))}
         </box>
@@ -179,6 +208,56 @@ export default Plugin.define({
 
     const toast = (message: string, variant: "info" | "success" | "warning" | "error" = "info") =>
       context.ui.toast.show({ message, variant })
+
+    // /infinite update and the palette command: re-check the signed manifest (or reuse the
+    // background result), then offer Install only for a verified newer version. Release notes
+    // are display-only; install authority always comes from the signed manifest (src/update.ts).
+    const showUpdate = async () => {
+      let res = updateInfo()
+      if (!res || !res.ok) {
+        res = await checkForUpdate(fetch, PLUGIN_VERSION)
+        setUpdateInfo(res)
+      }
+      if (!res.ok) {
+        await context.ui.dialog.alert({
+          title: "Infinite: update",
+          message: `Could not verify the signed update manifest (${res.error}).\n\nInstalled version: ${PLUGIN_VERSION}`,
+        })
+        return
+      }
+      if (!res.available) {
+        await context.ui.dialog.alert({
+          title: "Infinite: update",
+          message: `Plugin is up to date (${PLUGIN_VERSION}).`,
+        })
+        return
+      }
+      const notes = await fetchReleaseNotes(fetch, res.version).catch(() => null)
+      const notesText =
+        notes && notes.ok
+          ? `\n\n${notes.notes.name}${notes.notes.releasedAt ? ` (${notes.notes.releasedAt})` : ""}\n${notes.notes.description}`
+          : ""
+      const picked = await context.ui.dialog.select<string>({
+        title: `Infinite: update ${res.version} available`,
+        placeholder: `Installed ${PLUGIN_VERSION} · ${res.archiveName} (${(res.size / 1024 / 1024).toFixed(1)} MB)${notesText}`,
+        options: [
+          {
+            title: `Install v${res.version}`,
+            value: "install",
+            description: "Download, verify SHA-256 against the signed manifest, then install. Restart OpenCode when it finishes.",
+          },
+          { title: "Not now", value: "cancel", description: "Keep the current version" },
+        ],
+      })
+      if (picked !== "install") return
+      try {
+        startUpdate(res.version, res.sha256)
+      } catch (error) {
+        toast(`infinite: update failed to start (${error instanceof Error ? error.message : String(error)})`, "error")
+        return
+      }
+      toast(`infinite: updating to v${res.version} in the background — restart OpenCode when it finishes`, "success")
+    }
 
     const showStatus = async () => {
       const s = await getStatus()
@@ -323,6 +402,9 @@ export default Plugin.define({
             break
           case "settings":
             await showSettings()
+            break
+          case "update":
+            await showUpdate()
             break
           case "new-ip":
             await rotate()
@@ -541,7 +623,7 @@ export default Plugin.define({
         },
         {
           id: "opencode.infinite.menu",
-          title: "Infinite: command (status|new-ip|mode|fix|stop|force-unlock|lock-holder|auto-route|history|providers|check|auto|off|forget|diagnostics|agents)",
+          title: "Infinite: command (status|new-ip|mode|fix|stop|force-unlock|lock-holder|auto-route|history|providers|check|auto|off|forget|diagnostics|agents|update)",
           group: "Infinite",
           slash: { name: "infinite", arguments: true },
           run: (input?: string) => runSlash(input),
@@ -594,6 +676,13 @@ export default Plugin.define({
           group: "Infinite",
           palette: true,
           run: () => showSettings(),
+        },
+        {
+          id: "opencode.infinite.update",
+          title: "Infinite: check for updates",
+          group: "Infinite",
+          palette: true,
+          run: () => showUpdate(),
         },
       ],
     }))

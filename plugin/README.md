@@ -81,6 +81,16 @@ SHA-256 against the signed manifest, stages the release in
 finishes to load the new version. The private signing key is maintained offline and is not part of
 this repository; see `scripts/sign-update.mjs` and [docs/build.md](../docs/build.md#plugin-release).
 
+The TUI/CLI half offers the same flow without Desktop: at startup and every 6 hours it checks the
+same signed manifest in the background (silently, off the 4 s status poll), and the right-sidebar
+Infinite panel shows `update <version> available — /infinite update` only when a newer verified
+release exists. `/infinite update` (or the **Infinite: check for updates** palette command) reports
+"up to date" when there is nothing new, or opens a dialog with the GitLab release notes and an
+Install action that launches the same fixed PowerShell job (download → SHA-256 vs signed manifest →
+stage in `versions\<version>` → `install.ps1 -SkipBuild`). Verification lives in `src/update.ts`
+(node:crypto, same embedded RSA-3072 key and URLs as `gui/update.js`; keep the two in sync).
+Restart OpenCode after installing, exactly as with Desktop.
+
 ### From a clone of this repository (builds the sidecar with Cargo)
 
 ```powershell
@@ -121,6 +131,7 @@ The config backup is written once as `opencode.json.bak-opencode-infinite`.
 | `/infinite tokens` | token totals per IP, limit events, recovery times and exit health (dialog) |
 | `/infinite dictate` | voice typing (Win+H), Windows only |
 | `/infinite settings` | settings menu: mode and option toggles (no proxy-list or AGENTS.md editors in the TUI) |
+| `/infinite update` | check the signed manifest; offer Install when a newer verified release exists (restart OpenCode afterwards) |
 | `/infinite dashboard` | dashboard summary of tokens, limit timeline and per-exit success rates |
 | `/infinite export` | JSON export of token totals, connection history, limit events and exit stats |
 

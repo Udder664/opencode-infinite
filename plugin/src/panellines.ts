@@ -95,8 +95,14 @@ export function tokensText(t: TokensPayload | null, u?: UsagePayloadLite | null)
   return lines.join("\n")
 }
 
-export function panelLines(s: StatusLite | null, totalTokens?: number): string[] {
-  if (!s) return ["sidecar down"]
+export type UpdateNotice = { available: boolean; version?: string } | null | undefined
+
+export function panelLines(s: StatusLite | null, totalTokens?: number, update?: UpdateNotice): string[] {
+  const notice =
+    update?.available && update.version
+      ? [`update ${update.version} available — /infinite update`]
+      : []
+  if (!s) return ["sidecar down", ...notice]
   const o = s.options || {}
   const engine = s.active && s.active !== s.mode ? `/${s.mode.toLowerCase()}` : ""
   const lines = [
@@ -109,5 +115,6 @@ export function panelLines(s: StatusLite | null, totalTokens?: number): string[]
   if (s.rotating) lines.push("rotating…")
   if (s.recovering) lines.push("recovering…")
   if (totalTokens != null) lines.push(`tokens: ${fmt(totalTokens)}`)
+  lines.push(...notice)
   return lines
 }
