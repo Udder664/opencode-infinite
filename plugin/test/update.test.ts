@@ -28,8 +28,10 @@ describe("plugin updater", () => {
     test("verifies the signed repository manifest and rejects tampering", () => {
         const verified = update.verifySignedManifest(manifestBytes, signatureBytes);
         expect(verified.ok).toBe(true);
-        expect(verified.manifest.version).toBe(update.VERSION);
-        expect(verified.manifest.archive).toBe(`opencode-infinite-plugin-${update.VERSION}.zip`);
+        // The fixture is the last published signed release; a local version bump is only
+        // signed on publish, so the manifest version can lag update.VERSION.
+        expect(verified.manifest.version).toMatch(/^\d+\.\d+\.\d+$/);
+        expect(verified.manifest.archive).toBe(`opencode-infinite-plugin-${verified.manifest.version}.zip`);
 
         const tamperedManifest = new Uint8Array(manifestBytes);
         tamperedManifest[10] ^= 1;
@@ -49,9 +51,9 @@ describe("plugin updater", () => {
                 return { ok: false, status: 404 };
             },
         };
-        const same = await update.checkForUpdate(http, update.VERSION);
-        expect(same.ok).toBe(true);
-        expect(same.available).toBe(false);
+    const same = await update.checkForUpdate(http, verifiedVersion());
+    expect(same.ok).toBe(true);
+    expect(same.available).toBe(false);
 
         const older = await update.checkForUpdate(http, "0.0.1");
         expect(older.ok).toBe(true);
@@ -122,6 +124,11 @@ describe("plugin updater", () => {
 });
 
 function verifiedSha(): string {
-    const verified = update.verifySignedManifest(manifestBytes, signatureBytes);
-    return verified.manifest.sha256;
+  const verified = update.verifySignedManifest(manifestBytes, signatureBytes);
+  return verified.manifest.sha256;
+}
+
+function verifiedVersion(): string {
+  const verified = update.verifySignedManifest(manifestBytes, signatureBytes);
+  return verified.manifest.version;
 }

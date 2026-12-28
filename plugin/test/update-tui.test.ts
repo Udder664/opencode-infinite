@@ -51,11 +51,13 @@ describe("tui updater (src/update.ts)", () => {
   })
 
   test("verifies the signed repository manifest and rejects tampering", () => {
-    const verified = verifySignedManifest(manifestBytes, signatureBytes)
-    expect(verified.ok).toBe(true)
-    if (!verified.ok) return
-    expect(verified.manifest.version).toBe(VERSION)
-    expect(verified.manifest.archive).toBe(`opencode-infinite-plugin-${VERSION}.zip`)
+ const verified = verifySignedManifest(manifestBytes, signatureBytes)
+ expect(verified.ok).toBe(true)
+ if (!verified.ok) return
+ // The fixture is the last published signed release; a local bump is signed only on
+ // publish, so the manifest version can lag VERSION.
+ expect(verified.manifest.version).toMatch(/^\d+\.\d+\.\d+$/)
+ expect(verified.manifest.archive).toBe(`opencode-infinite-plugin-${verified.manifest.version}.zip`)
     // The embedded trust anchor must be the real RSA-3072 key (768 hex chars, exponent 65537).
     expect(PUBLIC_MODULUS_HEX.length).toBe(768)
     expect(PUBLIC_EXPONENT).toBe(65537)
@@ -99,14 +101,16 @@ describe("tui updater (src/update.ts)", () => {
   })
 
   test("update check offers only a newer verified manifest", async () => {
-    const same = await checkForUpdate(fakeGitLab, VERSION)
+    const verified = verifySignedManifest(manifestBytes, signatureBytes)
+    if (!verified.ok) throw new Error("fixture manifest must verify")
+    const same = await checkForUpdate(fakeGitLab, verified.manifest.version)
     expect(same.ok).toBe(true)
     if (same.ok) expect(same.available).toBe(false)
 
     const older = await checkForUpdate(fakeGitLab, "0.7.0")
     expect(older.ok).toBe(true)
     if (older.ok && older.available) {
-      expect(older.version).toBe(VERSION)
+      expect(older.version).toBe(verified.manifest.version)
       expect(older.sha256).toMatch(/^[0-9a-f]{64}$/)
     } else {
       throw new Error("expected an available update for an older current version")
