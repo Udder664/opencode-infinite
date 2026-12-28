@@ -6,7 +6,7 @@
 // from inside that verified archive.
 // CommonJS: required by gui/init.js and gui/settings.js.
 
-const VERSION = "0.8.0";
+const VERSION = "0.8.1";
 const PROJECT_ID = "88367491";
 const MANIFEST_URL = "https://gitlab.com/api/v4/projects/" + PROJECT_ID + "/repository/files/plugin-update.json/raw?ref=main";
 const SIGNATURE_URL = "https://gitlab.com/api/v4/projects/" + PROJECT_ID + "/repository/files/plugin-update.json.sig/raw?ref=main";
