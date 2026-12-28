@@ -40,6 +40,32 @@ Both checks run in CI on merge requests (`bun test` and `cargo test --locked`).
   release key, and `plugin/scripts/sign-update.mjs` writes both files at release time.
 - Keep lines in `.ps1` files PowerShell 5.1 compatible (`#requires -Version 5.1`).
 
+## Release
+
+`plugin/scripts/package-release.mjs` does the packaging that used to be manual: it builds
+`opencode-infinite-plugin-<version>.zip` with the same layout as the published releases
+(`agents/` + `plugin/`), refreshes the `SHA256SUMS` line, signs `plugin-update.json(.sig)`
+via `sign-update.mjs`, and — only with `--publish` — uploads the zip to the GitLab package
+registry and creates the `plugin-v<version>` release.
+
+1. Bump the version in all three places (the signer refuses a mismatch):
+   `plugin/package.json`, `VERSION` in `plugin/gui/update.js`, `version` in `plugin/gui/plugin.toml`.
+2. Make sure the git-ignored binaries are present (`plugin/sidecar/bin/`, the DeepAI `.node` addon):
+   run `plugin/install.ps1` to build/stage them. The script stops with a clear error if one is missing,
+   unless you pass `--allow-missing-binaries`.
+3. Run it (the release key comes from `--key`, `OPENCODE_INFINITE_RELEASE_KEY`, or
+   `~/.config/opencode-infinite/plugin-release-key.pem`; `--no-sign` skips signing on purpose):
+
+   ```sh
+   node plugin/scripts/package-release.mjs            # pack + SHA256SUMS + sign, local files only
+   node plugin/scripts/package-release.mjs --publish  # same, plus registry upload + GitLab release
+   ```
+
+4. Commit `plugin-update.json`, `plugin-update.json.sig` and `SHA256SUMS`, tag `plugin-v<version>`,
+   and push. `--publish` needs `GITLAB_TOKEN` in the environment. `--version x.y.z` overrides
+   `package.json`, `--out-dir <dir>` writes the artifacts outside the repo root, and
+   `--description "..."` sets the release notes.
+
 ## Reporting bugs
 
 Use the issue template. A report without the plugin version, the connection mode (`/infinite status`
