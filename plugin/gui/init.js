@@ -268,6 +268,19 @@ module.exports = plugin.defineWindow((ctx) => {
             themeChangedOff = Theme.Changed.Connect(() => {
                 themeInfo();
                 changed.Fire();
+                // A theme switch can tear down the overlay slot and leave state.wallImage
+                // pointing at a path the host no longer paints. Re-fetch when the cached
+                // image is missing or stale so the wallpaper comes back on its own.
+                if (
+                    typeof actions.previewWall === "function" &&
+                    lookMod.wallpaperNeedsLoad({
+                        bgPath: currentLook().bgPath,
+                        wallOpacity: state.wallOpacity,
+                        wallImagePath: state.wallImage && state.wallImage.path,
+                    })
+                ) {
+                    void actions.previewWall();
+                }
             });
         }
     } catch {
@@ -584,7 +597,9 @@ module.exports = plugin.defineWindow((ctx) => {
             state.wallMessage = "Image loaded";
         } catch (error) {
             if (state.disposed || id !== wallpaperRequest) return;
-            state.wallImage = null;
+            // Keep the last good image for this path: a transient sidecar hiccup must not
+            // blank a wallpaper that was already showing. It is retried on the next load.
+            if (!state.wallImage || state.wallImage.path !== path) state.wallImage = null;
             state.wallMessage = `Preview failed: ${hostLookError(error)}`;
         } finally {
             if (wallpaperLoadingPath === path) wallpaperLoadingPath = "";
@@ -702,7 +717,13 @@ module.exports = plugin.defineWindow((ctx) => {
         } else {
             queueHostLook(currentLook());
         }
-        if (initialRead && state.wallOpacity > 0 && currentLook().bgPath) {
+        if (
+            lookMod.wallpaperNeedsLoad({
+                bgPath: currentLook().bgPath,
+                wallOpacity: state.wallOpacity,
+                wallImagePath: state.wallImage && state.wallImage.path,
+            })
+        ) {
             void actions.previewWall();
         }
         changed.Fire();
@@ -833,6 +854,8 @@ module.exports = plugin.defineWindow((ctx) => {
                 state.agentsHydrated = false;
                 state.providers = null;
                 state.hostLookLoaded = false;
+                state.wallImage = null;
+                wallpaperRequest += 1;
                 state.tokens = null;
                 state.history = [];
                 state.hydrated = false;
