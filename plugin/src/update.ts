@@ -1,9 +1,9 @@
 // Signed plugin updater for the TUI/CLI half (Node/Bun).
 // Trust anchor: the same RSA-3072 public key compiled into gui/update.js. plugin-update.json on
 // GitLab main is trusted only with a valid PKCS#1 v1.5 SHA-256 signature from the offline release
-// key. Nothing fetched from the network is executed: the fixed PowerShell script below downloads
-// the release archive, hashes it against the signed manifest and only then runs the installer
-// from inside that verified archive.
+// key. Nothing fetched from the network is executed: the fixed updater script below (PowerShell
+// on Windows, POSIX sh on Linux/macOS) downloads the release archive, hashes it against the
+// signed manifest and only then runs the installer from inside that verified archive.
 //
 // CROSS-REFERENCE: this is a faithful port of plugin/gui/update.js (Desktop Psychoscript half).
 // The two files must stay in sync on the trust anchor (PUBLIC_MODULUS_HEX / PUBLIC_EXPONENT),
@@ -474,9 +474,88 @@ function utf16leBase64(text: string): string {
   return Buffer.from(text, "utf16le").toString("base64")
 }
 
-// Launch the fixed PowerShell update job detached and hidden, exactly like Desktop's
-// startUpdate. Only call this after the user explicitly picks Install.
+// Single-quote a value for POSIX sh. Only validated values (version, lowercase hex SHA-256,
+// and the URL rebuilt from them) pass through here, but quoting costs nothing.
+function shSingleQuoted(value: string): string {
+  return "'" + value.replace(/'/g, "'\\''") + "'"
+}
+
+// The POSIX sh twin of buildUpdateScript, for Linux/macOS. Same trust boundary: only the
+// validated version and SHA-256 from the signed manifest are inserted, the URL is rebuilt
+// from the pinned project and version, and the archive must hash to the signed value before
+// extraction. Each version is staged in its own folder and the registration is switched to
+// it, so a running OpenCode keeps using the previous version until restart. The staged
+// installer is install.sh -SkipBuild when the archive carries a prebuilt sidecar for this
+// OS/arch, and install.sh (which builds with cargo) otherwise; both refuse to run on a
+// mismatch. Mirrors buildShellUpdateScript in gui/update.js; keep the two in sync.
+export function buildShellUpdateScript(version: string, sha256: string): string {
+  if (!parseVersion(version)) throw new Error("invalid update version")
+  if (!/^[0-9a-f]{64}$/.test(String(sha256 || ""))) throw new Error("invalid update checksum")
+  const url = ARCHIVE_BASE + "/" + version + "/opencode-infinite-plugin-" + version + ".zip"
+  const lines = [
+    "#!/bin/sh",
+    "set -eu",
+    "version=" + shSingleQuoted(version),
+    "want=" + shSingleQuoted(sha256),
+    "url=" + shSingleQuoted(url),
+    'root="${INFINITE_INSTALL_DIR:-$HOME/.local/share/opencode-infinite-plugin}"',
+    'if [ -n "${XDG_DATA_HOME:-}" ]; then root="$XDG_DATA_HOME/opencode-infinite-plugin"; fi',
+    'zip=$(mktemp "${TMPDIR:-/tmp}/oc-infinite-${version}-XXXXXX.zip")',
+    'log="${TMPDIR:-/tmp}/opencode-infinite-update.log"',
+    "pending=''",
+    "note() { printf '%s\\n' \"$1\"; printf '%s\\n' \"$1\" >> \"$log\"; }",
+    'trap \'rm -f "$zip"; if [ -n "$pending" ]; then rm -rf "$pending"; fi\' EXIT INT TERM',
+    "printf '%s\\n' \"OpenCode Infinite update $version\" > \"$log\"",
+    "note 'Downloading the signed release archive...'",
+    'curl -fsSL --retry 3 -o "$zip" "$url"',
+    "have=$(sha256sum \"$zip\" 2>/dev/null | cut -d' ' -f1)",
+    'if [ -z "$have" ]; then have=$(shasum -a 256 "$zip" | cut -d" " -f1); fi',
+    'if [ "$have" != "$want" ]; then note "Update failed: archive SHA-256 mismatch: $have"; exit 1; fi',
+    "note 'Archive SHA-256 matches the signed manifest.'",
+    'versions="$root/versions"',
+    'mkdir -p "$versions"',
+    'stage="$versions/$version"',
+    'pending=$(mktemp -d "${TMPDIR:-/tmp}/oc-infinite-${version}-XXXXXX")',
+    "note 'Extracting...'",
+    'unzip -qo "$zip" -d "$pending"',
+    'if [ ! -f "$pending/plugin/install.sh" ]; then note \'Update failed: installer missing after extract\'; exit 1; fi',
+    'if [ -e "$stage" ]; then',
+    "  rm -rf \"$stage\" 2>/dev/null || {",
+    "    n=2",
+    '    while [ -e "$versions/$version-$n" ]; do n=$((n+1)); done',
+    '    stage="$versions/$version-$n"',
+    "    note \"Previous $version folder is in use; installing to $stage\"",
+    "  }",
+    "fi",
+    'mv "$pending" "$stage"',
+    "pending=''",
+    "note 'Installing...'",
+    "if [ ! -x \"$stage/plugin/sidecar/bin/infinite-sidecar\" ]; then",
+    '  if [ -f "$stage/plugin/sidecar/bin/infinite-sidecar.exe" ]; then note \'Update failed: release archive carries no sidecar for this OS; cannot build offline\'; exit 1; fi',
+    "  sh \"$stage/plugin/install.sh\"",
+    "else",
+    '  sh "$stage/plugin/install.sh" --skip-build',
+    "fi",
+    'chmod +x "$stage/plugin/sidecar/bin/infinite-sidecar" 2>/dev/null || true',
+    "note 'Updated. Restart OpenCode to load the new version.'",
+    "exit 0",
+  ]
+  return lines.join("\n") + "\n"
+}
+
+// Launch the fixed updater job detached and hidden, exactly like Desktop's startUpdate:
+// PowerShell on Windows, /bin/sh on Linux/macOS. Only call this after the user explicitly
+// picks Install.
 export function startUpdate(version: string, sha256: string): void {
+  if (process.platform !== "win32") {
+    const script = buildShellUpdateScript(version, sha256)
+    const child = spawn("/bin/sh", ["-s"], { detached: true, stdio: ["pipe", "ignore", "ignore"] })
+    child.on("error", () => {})
+    child.stdin?.on("error", () => {})
+    child.stdin?.end(script)
+    child.unref()
+    return
+  }
   const script = buildUpdateScript(version, sha256)
   const encoded = utf16leBase64(script)
   const child = spawn(

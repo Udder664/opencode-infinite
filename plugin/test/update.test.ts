@@ -121,6 +121,24 @@ describe("plugin updater", () => {
         expect(() => update.buildUpdateScript("0.7.3'; calc", hash)).toThrow();
         expect(() => update.buildUpdateScript("0.7.3", "not-a-hash")).toThrow();
     });
+
+    test("shell update script embeds only validated version and checksum", () => {
+        const hash = "a".repeat(64);
+        const script = update.buildShellUpdateScript("0.7.3", hash);
+        expect(script.startsWith("#!/bin/sh")).toBe(true);
+        expect(script).toContain(`version='0.7.3'`);
+        expect(script).toContain(`want='${hash}'`);
+        expect(script).toContain("opencode-infinite-plugin-0.7.3.zip");
+        expect(script).toContain("install.sh");
+        expect(script).toContain("--skip-build");
+        expect(script).toContain("sha256sum");
+        expect(script).toContain("opencode-infinite-plugin");
+        expect(script).not.toContain("install.ps1");
+        expect(script).not.toContain("powershell");
+        expect(() => update.buildShellUpdateScript("0.7.3'; calc", hash)).toThrow();
+        expect(() => update.buildShellUpdateScript("0.7.3", "not-a-hash")).toThrow();
+        expect(() => update.buildShellUpdateScript("0.7.3", "A".repeat(64))).toThrow();
+    });
 });
 
 function verifiedSha(): string {
