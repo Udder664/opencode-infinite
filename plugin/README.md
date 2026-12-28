@@ -17,7 +17,8 @@ server half (src/index.ts)
   /infinite command for modes, IP, diagnostics and Auto JB
 
 TUI half (src/tui.tsx)
-  footer + sidebar status, status dialog, mode picker, commands and /infinite
+  footer status, right-sidebar Infinite panel (mode/exit/proxy/auto-rotate/burned/tokens),
+  composer pill, status dialog, tokens dialog, settings menu, mode picker, commands and /infinite
 
 Desktop GUI half (gui/plugin.toml + gui/init.js, CommonJS Psychoscript)
   bottom bar, status dialog/panel, token readout + usage dashboard dialog, composer pill, titlebar item,
@@ -117,7 +118,9 @@ The config backup is written once as `opencode.json.bak-opencode-infinite`.
 | `/infinite forget` | forget used exit IPs |
 | `/infinite diagnostics` | print the engine log |
 | `/infinite agents [on\|off]` | Auto JB status or toggle |
-| `/infinite tokens` | token totals per IP, limit events, recovery times and exit health |
+| `/infinite tokens` | token totals per IP, limit events, recovery times and exit health (dialog) |
+| `/infinite dictate` | voice typing (Win+H), Windows only |
+| `/infinite settings` | settings menu: mode and option toggles (no proxy-list or AGENTS.md editors in the TUI) |
 | `/infinite dashboard` | dashboard summary of tokens, limit timeline and per-exit success rates |
 | `/infinite export` | JSON export of token totals, connection history, limit events and exit stats |
 

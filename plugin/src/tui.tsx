@@ -1,6 +1,7 @@
 import { Plugin } from "@opencode/plugin/tui"
 import { createSignal, onCleanup } from "solid-js"
 import { controlHeaders } from "./control"
+import { panelLines, tokensText, type TokensPayload, type UsagePayloadLite } from "./panellines"
 
 const CONTROL = "http://127.0.0.1:18130"
 
@@ -139,8 +140,13 @@ export default Plugin.define({
   id: "opencode.infinite.tui",
   async setup(context) {
     const [status, setStatus] = createSignal<Status | null>(null)
+    const [totalTokens, setTotalTokens] = createSignal<number | undefined>(undefined)
 
-    const poll = async () => setStatus(await getStatus())
+    const poll = async () => {
+      setStatus(await getStatus())
+      const t = await request<TokensPayload>("/tokens", undefined, 1200).catch(() => null)
+      if (t && typeof t.allTime?.total === "number") setTotalTokens(t.allTime.total)
+    }
     await poll()
     const timer = setInterval(() => void poll(), 4000)
     onCleanup(() => clearInterval(timer))
@@ -150,9 +156,25 @@ export default Plugin.define({
       render: () => <text fg={status() ? context.theme.text.base : context.theme.text.muted}>{label(status())}</text>,
     })
 
+    // Right sidebar panel, inside the scroll area after Context/MCP (host slot
+    // "sidebar.content", confirmed present in opencode v2.6.7). The old
+    // "sidebar.footer" line was pinned outside the scroll box and got cut off
+    // at the bottom of the screen, so it is gone.
     context.ui.slot({
-      append: "sidebar.footer",
-      render: () => <text fg={status() ? context.theme.text.base : context.theme.text.muted}>{label(status())}</text>,
+      append: "sidebar.content",
+      render: () => (
+        <box flexDirection="column" paddingLeft={1} paddingRight={1} paddingTop={1} paddingBottom={1} gap={0}>
+          <text fg={context.theme.text.base}>Infinite</text>
+          {panelLines(status(), totalTokens()).map((line) => (
+            <text fg={context.theme.text.muted}>{line}</text>
+          ))}
+        </box>
+      ),
+    })
+
+    context.ui.slot({
+      append: "session.composer.top",
+      render: () => <text fg={status() ? context.theme.text.muted : context.theme.text.muted}>{label(status())}</text>,
     })
 
     const toast = (message: string, variant: "info" | "success" | "warning" | "error" = "info") =>
@@ -223,6 +245,67 @@ export default Plugin.define({
       await poll()
     }
 
+    const showTokens = async () => {
+      const [tokens, usage] = await Promise.all([
+        request<TokensPayload>("/tokens"),
+        request<UsagePayloadLite>("/usage", undefined, 5000).catch(() => null),
+      ])
+      await context.ui.dialog.alert({ title: "Infinite: tokens", message: tokensText(tokens, usage) })
+    }
+
+    const runDictate = async () => {
+      // Voice typing (Win+H) is Windows only, same gate as Desktop (init.js).
+      if (typeof process !== "undefined" && process.platform !== "win32") {
+        toast("infinite: voice typing (Win+H) is Windows only", "error")
+        return
+      }
+      const res = await post<{ ok?: boolean; message?: string }>("/dictate", 15_000).catch(() => null)
+      if (!res) {
+        toast("infinite: sidecar did not answer", "error")
+        return
+      }
+      toast(
+        res.ok === false
+          ? `infinite: ${res.message ?? "could not trigger Win+H"}`
+          : "infinite: voice typing triggered (Win+H). Press Enter yourself to send.",
+        res.ok === false ? "error" : "success",
+      )
+    }
+
+    const showSettings = async () => {
+      const s = await getStatus()
+      if (!s) {
+        toast("infinite: sidecar is not running", "error")
+        return
+      }
+      const o = s.options || {}
+      const on = (v?: boolean) => (v ? "on" : "off")
+      type Opt = { value: string; label: string; hint?: string }
+      const opts: Opt[] = [
+        ...MODES.map((m) => ({ value: `mode:${m.id}`, label: `Mode: ${m.label}`, hint: m.hint })),
+        { value: "opt:auto", label: `Auto-rotate: ${o.auto === false ? "off" : "on"}` },
+        { value: "opt:autoRoute", label: `Auto route: ${on(o.autoRoute)}` },
+        { value: "opt:rotateForever", label: `Rotate until it works: ${on(o.rotateForever)}` },
+        { value: "opt:autoResumeGoal", label: `Auto-resume goal: ${on(o.autoResumeGoal)}` },
+        { value: "opt:warpStable", label: `Warp stable: ${on(o.warpStable)}` },
+        { value: "opt:failClosed", label: `Fail closed: ${on(o.failClosed)}` },
+        { value: "opt:chainProxiesViaWarp", label: `Chain proxies via WARP: ${on(o.chainProxiesViaWarp)}` },
+      ]
+      const picked = await context.ui.dialog.select({ title: "Infinite settings", options: opts })
+      if (!picked) return
+      if (picked.startsWith("mode:")) {
+        const mode = picked.slice(5)
+        const res = await request<{ ok?: boolean; message?: string }>("/mode", { method: "POST", body: JSON.stringify({ mode }) }, 30_000)
+        toast(res && res.ok !== false ? `infinite: switched to ${mode}` : `infinite: ${res?.message ?? "mode change failed"}`, res && res.ok !== false ? "success" : "error")
+        await poll()
+        return
+      }
+      const key = picked.slice(4) as keyof Options
+      const current = s.options?.[key]
+      const next = !(current === true)
+      await setOptions({ [key]: next } as Partial<Options>)
+    }
+
     const runSlash = async (raw?: string) => {
       try {
         const words = (raw ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean)
@@ -231,6 +314,15 @@ export default Plugin.define({
         switch (arg) {
           case "status":
             await showStatus()
+            break
+          case "tokens":
+            await showTokens()
+            break
+          case "dictate":
+            await runDictate()
+            break
+          case "settings":
+            await showSettings()
             break
           case "new-ip":
             await rotate()
@@ -481,6 +573,27 @@ export default Plugin.define({
           group: "Infinite",
           palette: true,
           run: () => runSlash("auto-route"),
+        },
+        {
+          id: "opencode.infinite.tokens",
+          title: "Infinite: tokens usage",
+          group: "Infinite",
+          palette: true,
+          run: () => showTokens(),
+        },
+        {
+          id: "opencode.infinite.dictate",
+          title: "Infinite: voice typing (Win+H)",
+          group: "Infinite",
+          palette: true,
+          run: () => runDictate(),
+        },
+        {
+          id: "opencode.infinite.settings",
+          title: "Infinite: settings",
+          group: "Infinite",
+          palette: true,
+          run: () => showSettings(),
         },
       ],
     }))
