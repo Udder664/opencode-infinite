@@ -6,6 +6,7 @@
 const fmt = require("./format");
 const glass = require("./glass");
 const lookMod = require("./look");
+const updateMod = require("./update");
 
 const DEFAULT_AGENTS_MAX_CHARS = 750000;
 
@@ -64,6 +65,51 @@ function button(ui, key, text, opts) {
 
 function chip(ui, key, label, active, disabled, onPress, help) {
     return glass.glassChip(ui, key, label, active, disabled, onPress, help, _glassLook, _glassState);
+}
+
+function opacitySlider(ui, key, value, max, disabled, onChange) {
+    const g = glass.palette(ui, _glassLook, _glassState);
+    const v = Math.max(0, Math.min(max, Math.round(Number(value) || 0)));
+    const pct = (v / max) * 100;
+    const apply = (ev) => {
+        const fx = ev && Number(ev.fx);
+        if (!Number.isFinite(fx)) return;
+        onChange(Math.round(Math.max(0, Math.min(1, fx)) * max));
+    };
+    return ui.row({ key: key + "-row", w: "full", gap: 12, align: "center" }, [
+        ui.row({
+            key,
+            role: "slider",
+            label: "Wallpaper opacity",
+            help: `${v}% (0-${max}%)`,
+            w: "full",
+            grow: 1,
+            minW: 0,
+            h: 24,
+            gap: 0,
+            align: "center",
+            cursor: disabled ? "not-allowed" : "pointer",
+            opacity: disabled ? 0.5 : 1,
+            disabled: !!disabled,
+            onDrag: disabled ? undefined : apply,
+            onPress: disabled ? undefined : apply,
+        }, [
+            ui.box({ key: key + "-fill", h: 6, radius: 999, fill: g.accent, grow: Math.max(pct, 0.0001), minW: 0 }),
+            ui.box({
+                key: key + "-thumb",
+                w: 16,
+                h: 16,
+                radius: 999,
+                fill: ui.hex("#ffffff"),
+                border: g.accent,
+                borderWidth: 2,
+                shadow: "raised",
+                shrink: false,
+            }),
+            ui.box({ key: key + "-rest", h: 6, radius: 999, fill: g.switchOffFill, grow: Math.max(100 - pct, 0.0001), minW: 0 }),
+        ]),
+        ui.text(`${v}%`, { key: key + "-value", size: 12, weight: "semibold", color: tc(ui, "base"), minW: 38 }),
+    ]);
 }
 
 function checkboxRow(ui, key, label, checked, onChange, disabled) {
@@ -219,6 +265,82 @@ function sidebar(ui, state, actions) {
         ui.text("Made by R1ch4rd and jekooo", { size: 11, color: tc(ui, "weak") }),
     ]);
 
+    const upd = state.update || {};
+    const currentVersion = "v" + updateMod.VERSION;
+    const updateAvailable = !!(upd.available && upd.version && upd.sha256);
+    let updateControl = null;
+    if (upd.status === "installed") {
+        updateControl = ui.text("Restart OpenCode", {
+            key: "inf-sb-update-state",
+            size: 11,
+            color: tc(ui, "weak"),
+            noWrap: true,
+            shrink: false,
+        });
+    } else if (upd.status === "installing") {
+        updateControl = ui.text("Updating...", {
+            key: "inf-sb-update-state",
+            size: 11,
+            color: tc(ui, "weak"),
+            noWrap: true,
+            shrink: false,
+        });
+    } else if (updateAvailable) {
+        updateControl = ui.box(
+            {
+                key: "inf-sb-update",
+                role: "button",
+                label: "Update available",
+                help: "Review what's new in v" + upd.version + " before installing",
+                px: 9,
+                py: 4,
+                radius: 7,
+                fill: g.accentSoft,
+                hover: g.rowActiveHover,
+                border: g.rowActiveBorder,
+                borderWidth: 1,
+                cursor: "pointer",
+                pressScale: 0.97,
+                hoverTransition: 0.15,
+                shrink: false,
+                align: "center",
+                justify: "center",
+                onPress: () => actions.openUpdateNotes(),
+            },
+            [
+                ui.text("Update available", {
+                    size: 11,
+                    weight: "semibold",
+                    color: g.accent,
+                    noWrap: true,
+                }),
+            ],
+        );
+    }
+    const versionRow = ui.row(
+        {
+            key: "inf-sb-version-row",
+            w: "full",
+            px: 10,
+            pt: 4,
+            gap: 6,
+            align: "center",
+        },
+        [
+            ui.text(currentVersion, {
+                key: "inf-sb-version",
+                size: 11,
+                color: tc(ui, "weak"),
+                tabular: true,
+                noWrap: true,
+                grow: 1,
+                label: "Plugin version " + currentVersion,
+                help: updateAvailable ? "Plugin version " + currentVersion + "; v" + upd.version + " is available." : "Plugin version " + currentVersion,
+            }),
+            updateControl,
+        ].filter(Boolean),
+    );
+
     return glass.sidebarPanel(ui, "inf-settings-sidebar", [
         brand,
         glass.navGroup(ui, "inf-nav-conn", "Connection", [
@@ -237,6 +359,7 @@ function sidebar(ui, state, actions) {
         ], active, pick, _glassLook, _glassState),
         ui.box({ grow: 1, minH: 8 }),
         statusBadge,
+        versionRow,
     ], _glassLook, _glassState);
 }
 
@@ -313,22 +436,10 @@ function warpPage(view, env) {
     const opt = state.options || {};
     const busy = !!state.busy;
 
-    const engineDesc = [
-        ["auto", "Automatic", "Uses the Cloudflare app when installed, built-in tunnel otherwise."],
-        ["builtin", "Built into OpenCode", "Nothing to install: self-registered tunnel that rotates per request."],
-        ["client", "Cloudflare app", "Uses the installed WARP client proxy on port 40000 with built-in fallback."],
-    ];
-
     return ui.col({ key: "inf-tab-advanced", w: "full", gap: 22 }, [
         pageHead(ui, "inf-head-warp", "WARP & Routing",
-            "Choose the WARP backend and control how tunnel failures and chaining behave."),
-        group(ui, "inf-card-warp", "WARP engine", "", [
-            block(ui, "inf-warp-list", engineDesc.map(([val, title, hint]) =>
-                glass.glassSelectRow(ui, `inf-warp-${val}`, title, hint,
-                    (opt.warpEngine || "auto") === val,
-                    () => actions.saveOptions({ warpEngine: val }),
-                    _glassLook, _glassState),
-            )),
+            "Control WARP hardening, tunnel failures, and chaining. The WARP tunnel is built into OpenCode."),
+        group(ui, "inf-card-warp", "WARP", "", [
             toggleRow(ui, "inf-t-warp-stable", "Reinforced WARP for restrictive networks",
                 "Fixes WARP dropping on some Wi-Fi networks: more Cloudflare endpoints, safe MTU, and key recovery.",
                 !!opt.warpStable, (on) => actions.saveOptions({ warpStable: on }), busy),
@@ -492,6 +603,52 @@ function personalizationPage(view, env) {
                     "Optional override for plugin text and 'Infinite Custom' ink.",
                     (hex) => actions.toggleLook({ textColor: hex }),
                     () => actions.toggleLook({ textColor: "" })),
+            ]),
+        group(ui, "inf-wall", "Wallpaper · Desktop",
+            "Subtle overlay image over the interface. Choose a local PNG or JPEG up to 11 MiB.", [
+                block(ui, "inf-wall-content", [
+                    ui.row({ w: "full", gap: 8, wrap: true, align: "center" }, [
+                        button(ui, "wall-choose", state.wallPicking ? "Opening picker…" : look.bgPath ? "Change image…" : "Choose image…", {
+                            variant: "primary",
+                            disabled: !!state.wallPicking,
+                            onPress: () => actions.chooseWallpaper(),
+                        }),
+                        button(ui, "wall-clear", "Clear", {
+                            disabled: !look.bgPath && state.wallOpacity === 0,
+                            onPress: () => actions.saveWallpaper(""),
+                        }),
+                    ]),
+                    ui.text(look.bgPath || "No image selected", {
+                        size: 12,
+                        color: look.bgPath ? tc(ui, "base") : tc(ui, "weak"),
+                        selectable: !!look.bgPath,
+                        wrap: true,
+                    }),
+                    ...(state.wallImage ? [ui.image({
+                        src: state.wallImage.src,
+                        w: "full",
+                        h: 140,
+                        fit: "contain",
+                        preview: false,
+                    })] : []),
+                    ui.row({ w: "full", gap: 8, wrap: true, align: "center" }, ["fill", "fit"].map((mode) =>
+                        button(ui, "wall-scale-" + mode, mode === "fill" ? "Cover" : "Fit", {
+                            pressed: look.bgFit === mode,
+                            disabled: !look.bgPath,
+                            onPress: () => actions.toggleLook({ bgFit: mode }),
+                        }))),
+                    opacitySlider(ui, "wall-opacity-slider", state.wallOpacity, 60, !look.bgPath, (n) => actions.wallOpacity(n)),
+                    ui.text(
+                        state.hostLookOk === false
+                            ? state.hostLookNote
+                            : state.wallMessage || state.hostLookNote || "Choose an image, then drag the slider to set overlay opacity.",
+                        {
+                            size: 12,
+                            color: state.hostLookOk === false ? tc(ui, "danger") : tc(ui, "weak"),
+                            wrap: true,
+                        },
+                    ),
+                ]),
             ]),
         group(ui, "inf-pers-look", "Backup & reset", "", [
             block(ui, "inf-look-blk", [
@@ -844,6 +1001,200 @@ function renderSettings(view, env) {
     );
 }
 
+function releaseDateLabel(raw) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(raw || ""));
+    return m ? `${m[1]}-${m[2]}-${m[3]}` : "";
+}
+
+function renderUpdate(view, env) {
+    const { ui, state, look, actions } = env;
+    _glassLook = look || lookMod.DEFAULT_LOOK;
+    _glassState = state || null;
+    const g = glass.palette(ui, _glassLook, _glassState);
+    const upd = state.update || {};
+    const notes = state.updateNotes || {};
+    const target = notes.version || upd.version || "";
+    const installing = upd.status === "installing";
+    const installed = upd.status === "installed";
+    const notesReady = notes.status === "ready" && !!notes.description;
+    const notesFailed = notes.status === "error";
+
+    let scrollBody;
+    if (notesReady) {
+        const meta = [];
+        if (notes.name) meta.push(notes.name);
+        const date = releaseDateLabel(notes.releasedAt);
+        if (date) meta.push("Released " + date);
+        const markdown =
+            typeof ui.markdown === "function"
+                ? ui.markdown({
+                      key: "inf-update-markdown",
+                      source: notes.description,
+                      w: "full",
+                      size: 13,
+                      lineHeight: 21,
+                  })
+                : ui.text(notes.description, {
+                      key: "inf-update-text",
+                      size: 12,
+                      color: g.textBase,
+                      selectable: true,
+                      wrap: true,
+                  });
+        scrollBody = ui.col(
+            {
+                key: "inf-update-scroll",
+                w: "full",
+                grow: 1,
+                minH: 0,
+                scrollY: true,
+                px: 24,
+                py: 18,
+                gap: 10,
+            },
+            [
+                meta.length
+                    ? ui.text(meta.join(" \u00b7 "), {
+                          key: "inf-update-meta",
+                          size: 11,
+                          color: g.textWeak,
+                          wrap: true,
+                      })
+                    : null,
+                markdown,
+            ].filter(Boolean),
+        );
+    } else if (notesFailed) {
+        const fallbackUrl = updateMod.parseVersion(target) ? updateMod.releaseUrl(target) : "";
+        scrollBody = ui.col(
+            {
+                key: "inf-update-scroll",
+                w: "full",
+                grow: 1,
+                minH: 0,
+                scrollY: true,
+                px: 24,
+                py: 20,
+                gap: 8,
+            },
+            [
+                ui.text("Could not load release notes", { size: 14, weight: "semibold", color: g.textStrong }),
+                ui.text(notes.error || "GitHub did not answer.", { size: 12, color: g.textWeak, wrap: true }),
+                ui.text("You can retry, open the release page, or still install v" + target + " from the signed manifest.", {
+                    size: 12,
+                    color: g.textWeak,
+                    wrap: true,
+                }),
+                ui.text(notes.url || fallbackUrl, {
+                    size: 11,
+                    mono: true,
+                    color: g.textWeak,
+                    selectable: true,
+                    wrap: true,
+                }),
+            ],
+        );
+    } else {
+        scrollBody = ui.col(
+            {
+                key: "inf-update-scroll",
+                w: "full",
+                grow: 1,
+                minH: 0,
+                scrollY: true,
+                px: 24,
+                py: 22,
+                gap: 8,
+            },
+            [ui.text("Loading release notes for v" + target + "...", { size: 13, color: g.textWeak })],
+        );
+    }
+
+    let statusLine;
+    let statusColor = g.textWeak;
+    if (installed) {
+        statusLine = "v" + (upd.version || target) + " installed. Restart OpenCode to use it.";
+        statusColor = g.textSuccess;
+    } else if (installing) {
+        statusLine = "Downloading and installing v" + (upd.version || target) + "...";
+    } else if (upd.error) {
+        statusLine = upd.error;
+        statusColor = g.textDanger;
+    } else {
+        statusLine = "The archive SHA-256 is verified against the signed manifest before installing.";
+    }
+
+    const buttons = [];
+    if (notesFailed && updateMod.parseVersion(target)) {
+        buttons.push(
+            button(ui, "inf-update-retry", "Retry", {
+                help: "Load the release notes again",
+                onPress: () => void actions.loadUpdateNotes(target),
+            }),
+        );
+    }
+    if (updateMod.parseVersion(target)) {
+        buttons.push(
+            button(ui, "inf-update-release-page", "GitHub release", {
+                help: "Open the release page in your browser",
+                onPress: () => actions.openReleasePage(),
+            }),
+        );
+    }
+    if (!installed) {
+        buttons.push(
+            button(ui, "inf-update-later", "Later", {
+                onPress: () => actions.closeDialog(),
+            }),
+        );
+    }
+    if (installed) {
+        buttons.push(
+            button(ui, "inf-update-done", "Close", {
+                variant: "primary",
+                onPress: () => actions.closeDialog(),
+            }),
+        );
+    } else if (installing) {
+        buttons.push(button(ui, "inf-update-install", "Updating...", { disabled: true }));
+    } else if (upd.available && upd.version && upd.sha256) {
+        buttons.push(
+            button(ui, "inf-update-install", "Install v" + upd.version, {
+                variant: "primary",
+                help: "Download and install v" + upd.version + " after verifying the signed manifest",
+                onPress: () => actions.installUpdate(),
+            }),
+        );
+    }
+
+    const footer = ui.col(
+        {
+            key: "inf-update-footer",
+            w: "full",
+            gap: 10,
+            px: 24,
+            py: 14,
+            fill: g.headerFill[0],
+        },
+        [
+            ui.text(statusLine, { key: "inf-update-status", size: 11, color: statusColor, wrap: true }),
+            ui.row({ key: "inf-update-actions", w: "full", gap: 8, wrap: true, align: "center", justify: "end" }, buttons),
+        ],
+    );
+
+    return ui.col(
+        {
+            key: "inf-update-root",
+            w: "full",
+            h: "full",
+            grow: 1,
+            minH: 0,
+            gap: 0,
+        },
+        [scrollBody, ui.box({ key: "inf-update-rule", w: "full", h: 1, fill: g.dividerSoft }), footer],
+    );
+}
+
 function renderAgents(view, env) {
     const { ui, state, look } = env;
     _glassLook = look || lookMod.DEFAULT_LOOK;
@@ -870,4 +1221,4 @@ const SEARCH_ENTRIES = [
     { id: "inf-card-agents", title: "AGENTS.md", description: "Auto JB instructions and presets", keywords: "infinite agents auto jb instructions preset" },
 ];
 
-module.exports = { renderSettings, renderAgents, SEARCH_ENTRIES, setEditor, readEditor };
+module.exports = { renderSettings, renderUpdate, renderAgents, SEARCH_ENTRIES, setEditor, readEditor };

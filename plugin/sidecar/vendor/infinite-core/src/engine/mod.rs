@@ -11,7 +11,7 @@ mod tor_proxy;
 mod urnetwork;
 pub(crate) mod warp;
 
-pub(crate) use warp::kill_lingering;
+pub(crate) use net::kill_lingering;
 
 pub use lantern::installed as lantern_installed;
 pub use psiphon::installed as psiphon_installed;
@@ -42,10 +42,9 @@ use tor_proxy::{
     pick_proxy, proxy_works, refill_pool, rotate_proxy, rotate_socks, rotate_tor, rotate_vpn,
     start_tor, stop_tor,
 };
-use warp::{connect_warp, warp_direct_stop, warp_proxy};
+use warp::{connect_warp, stop_warp, warp_proxy};
 
-const WARP_PORT: u16 = 40000;
-const WARP_DIRECT_PORT: u16 = 40001;
+const WARP_PORT: u16 = 40001;
 const TOR_SOCKS: u16 = 19050;
 const TOR_CONTROL: u16 = 19051;
 const TOR_HTTP: u16 = 18118;
@@ -104,7 +103,6 @@ pub(self) struct Saved {
     socks: String,
     burned: Vec<String>,
     burned_at: f64,
-    warp_engine: String,
     /// Opt-in WARP hardening: MTU/keepalive, wider endpoint pool, per-endpoint check, handshake timings.
     warp_stable: bool,
     /// Retry IP rotation indefinitely until a clean exit answers (stopped explicitly by user).
@@ -130,13 +128,7 @@ pub(self) struct Saved {
 pub(self) struct State {
     saved: Option<Saved>,
     warp_tunnel: bool,
-    prefer_warp_client: bool,
-    warp_client_failed: bool,
-    /// The Cloudflare app's mode (as a `warp-cli mode` argument) and whether it was connected,
-    /// before WARP put it in proxy mode. Leaving WARP puts it back.
-    warp_client_prev: Option<(String, bool)>,
     last_warp_endpoint: Option<String>,
-    warp_child: Option<Child>,
     locked: bool,
     locked_since: f64,
     locked_by: String,
@@ -144,6 +136,10 @@ pub(self) struct State {
     auto_note: String,
     /// The last status lines with when they were set, for the diagnostics copy.
     notes: std::collections::VecDeque<(f64, String)>,
+    notes_loaded: bool,
+    /// Auto tried every route and fail-closed is holding traffic. Cleared by a successful route
+    /// switch or any explicit action that leaves Auto's failure state.
+    auto_blocked: bool,
     known: HashMap<String, String>,
     resumed_at: HashMap<String, f64>,
     probing: HashSet<String>,
@@ -333,11 +329,6 @@ pub(self) fn load_saved() -> Saved {
                 })
                 .unwrap_or_default(),
             burned_at: raw["burnedAt"].as_f64().unwrap_or(0.0),
-            warp_engine: match raw["warpEngine"].as_str() {
-                Some("client") => "client".into(),
-                Some("builtin") => "builtin".into(),
-                _ => "auto".into(),
-            },
             warp_stable: raw["warpStable"].as_bool().unwrap_or(false),
             fail_closed: raw["failClosed"].as_bool().unwrap_or(false),
             chain_proxies_via_warp: raw["chainProxiesViaWarp"].as_bool().unwrap_or(false),
@@ -351,7 +342,6 @@ pub(self) fn load_saved() -> Saved {
             auto: true,
             auto_route: true,
             attempts: 15,
-            warp_engine: "auto".into(),
             ..Saved::default()
         },
     };
@@ -381,7 +371,6 @@ pub(self) fn save_saved(s: &Saved) -> Result<(), String> {
         "socks": s.socks,
         "burned": s.burned,
         "burnedAt": s.burned_at,
-        "warpEngine": s.warp_engine,
         "autoRoute": s.auto_route,
         "urnProxy": s.urn_proxy,
         "urnClient": s.urn_client,
@@ -649,11 +638,93 @@ pub(crate) fn bump_egress_epoch() {
     write_egress_epoch(&path);
 }
 
+pub(super) fn set_auto_blocked(blocked: bool) {
+    if let Ok(mut g) = st().lock() {
+        g.auto_blocked = blocked;
+    }
+}
+
+/// True while Auto exhausted every route and fail-closed is holding traffic.
+pub fn auto_blocked() -> bool {
+    st().lock().map(|g| g.auto_blocked).unwrap_or(false)
+}
+
+/// The engine's latest status line, used by `/status` when the watch slot has nothing yet.
+pub fn status_note() -> String {
+    st().lock().map(|g| g.auto_note.clone()).unwrap_or_default()
+}
+
+/// A compact age label shared by the diagnostics note history and log file headers.
+pub(self) fn format_age(secs: f64) -> String {
+    let s = secs.max(0.0);
+    if s < 120.0 {
+        format!("{}s", s.round() as i64)
+    } else if s < 7200.0 {
+        format!("{}m", (s / 60.0).round() as i64)
+    } else {
+        format!("{}h", (s / 3600.0).round() as i64)
+    }
+}
+
+fn notes_file() -> PathBuf {
+    state_dir().join("recent-status.json")
+}
+
+/// Loads the status history saved by the previous run, once, so "Copy diagnostics" after a
+/// restart still shows why the last startup failed (in-memory `g.notes` alone started empty).
+fn ensure_notes_loaded(g: &mut State) {
+    if g.notes_loaded {
+        return;
+    }
+    g.notes_loaded = true;
+    if cfg!(test) || !g.notes.is_empty() {
+        return;
+    }
+    let Ok(raw) = std::fs::read_to_string(notes_file()) else {
+        return;
+    };
+    let Ok(items) = serde_json::from_str::<Vec<Value>>(&raw) else {
+        return;
+    };
+    for item in items {
+        let at = item["at"].as_f64().unwrap_or(0.0);
+        let text = item["text"].as_str().unwrap_or("");
+        if !text.is_empty() {
+            g.notes.push_back((at, text.to_string()));
+        }
+    }
+    while g.notes.len() > 20 {
+        g.notes.pop_front();
+    }
+}
+
+fn save_notes(g: &State) {
+    if cfg!(test) {
+        return;
+    }
+    let items: Vec<Value> = g
+        .notes
+        .iter()
+        .map(|(at, text)| serde_json::json!({ "at": at, "text": text }))
+        .collect();
+    let Ok(raw) = serde_json::to_string(&items) else {
+        return;
+    };
+    let path = notes_file();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, raw);
+}
+
 pub(self) fn remember_result(res: Value) -> Value {
     if is_stopped() {
         return res;
     }
     let mode = load_saved().mode;
+    if res["ok"].as_bool() == Some(true) {
+        set_auto_blocked(false);
+    }
     if res["ok"].as_bool() == Some(true)
         && let Some(ip) = res["ip"].as_str().filter(|s| !s.is_empty())
     {
@@ -685,7 +756,6 @@ pub fn get_options() -> Result<Value, String> {
         "rotateUrl": s.rotate_url,
         "vpnLocations": s.vpn_locations,
         "socks": s.socks,
-        "warpEngine": s.warp_engine,
         "burned": s.burned.len(),
         "autoRoute": s.auto_route,
         "warpStable": s.warp_stable,
@@ -913,13 +983,9 @@ pub async fn set_options(next: Value) -> Result<Value, String> {
         .take(500)
         .collect::<Vec<_>>()
         .join("\n");
-    let warp_engine = match next["warpEngine"].as_str() {
-        Some("client") => "client".into(),
-        Some("builtin") => "builtin".into(),
-        _ => "auto".into(),
-    };
     let mut turning_off = false;
     let mut turning_auto_off = false;
+    let mut fail_closed_off = false;
     let mut effective_attempts = 15i64;
     try_update_saved(|s| {
         let next_auto = next["auto"].as_bool().unwrap_or(true);
@@ -932,11 +998,11 @@ pub async fn set_options(next: Value) -> Result<Value, String> {
         s.rotate_url = rotate_url;
         s.vpn_locations = vpn_locations;
         s.socks = socks;
-        s.warp_engine = warp_engine;
         if let Some(b) = next["warpStable"].as_bool() {
             s.warp_stable = b;
         }
         if let Some(b) = next["failClosed"].as_bool() {
+            fail_closed_off = s.fail_closed && !b;
             s.fail_closed = b;
         }
         if let Some(b) = next["chainProxiesViaWarp"].as_bool() {
@@ -950,6 +1016,9 @@ pub async fn set_options(next: Value) -> Result<Value, String> {
             s.auto_resume_goal = b;
         }
     })?;
+    if fail_closed_off {
+        set_auto_blocked(false);
+    }
     if turning_off || turning_auto_off {
         cancel_rotation();
         crate::watch::reset_watch_state();
@@ -1052,8 +1121,24 @@ pub fn service_env() -> Result<Value, String> {
 /// Port of `prepareMode` (`infinite.ts:1033`) — never blocks local server startup.
 pub async fn prepare_mode() -> Result<Value, String> {
     let stop_gen = stop_generation();
-    let mode = load_saved().mode;
+    let saved = load_saved();
+    let mode = saved.mode.clone();
     ensure_proxy_gate_for_mode(&mode);
+    // Auto keeps its last route in `mode`. Resuming only that one used to leave Auto stuck on a
+    // dead WARP after a restart instead of falling through to the rest of AUTO_ORDER.
+    if saved.auto_route
+        && let Some(preferred) = AUTO_ORDER.iter().copied().find(|m| *m == mode)
+    {
+        let _ = auto_status(
+            format!("Auto: checking {}…", probe::mode_label(preferred)),
+            None,
+            None,
+        );
+        tokio::spawn(async move {
+            auto_at_startup(stop_gen, Some(preferred.to_string())).await;
+        });
+        return Ok(js::undefined());
+    }
     if mode == "TOR" {
         let _ = auto_status("starting Tor…".into(), None, None);
         tokio::spawn(async move {
@@ -1161,7 +1246,10 @@ pub async fn prepare_mode() -> Result<Value, String> {
         spawn_socks_bridge(SOCKS_HTTP, false);
     }
     let url = upstream_url();
-    if let Some(u) = url
+    // A listening port is not proof WARP carries traffic: the in-process proxy binds before the
+    // WireGuard handshake completes. WARP always goes through connect_warp below.
+    if mode != "WARP"
+        && let Some(u) = url
         && reachable(&u).await
     {
         return Ok(js::undefined());
@@ -1170,28 +1258,24 @@ pub async fn prepare_mode() -> Result<Value, String> {
         // Auto that fell back to Direct last run looks for a route again, in the background.
         // auto_connect never calls prepare_mode, so this runs once per startup.
         if load_saved().auto_route {
+            let _ = auto_status("Auto: looking for a route…".into(), None, None);
             tokio::spawn(async move {
-                if stop_changed(stop_gen) || is_stopped() {
-                    return;
-                }
-                // Another action holding the network goes first; Auto does not run beside it.
-                let Some(epoch) = lock(Some("auto at startup".into()), None)
-                    .ok()
-                    .and_then(|v| v.as_f64())
-                else {
-                    return;
-                };
-                if !stop_changed(stop_gen) && !is_stopped() {
-                    let _ = auto_connect().await;
-                }
-                let _ = unlock_epoch(epoch);
+                auto_at_startup(stop_gen, None).await;
             });
         }
         return Ok(js::undefined());
     }
     if mode == "WARP" {
-        let Ok(epoch_val) = lock(Some("startup WARP connect".into()), None) else {
-            return Ok(js::undefined());
+        let epoch_val = match lock(Some("startup WARP connect".into()), None) {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = auto_status(
+                    "another action is changing the network; WARP will follow it".into(),
+                    None,
+                    None,
+                );
+                return Ok(js::undefined());
+            }
         };
         let Some(epoch) = epoch_val.as_f64() else {
             let _ = auto_status(
@@ -1336,7 +1420,7 @@ pub async fn apply_mode(next: String) -> Result<Value, String> {
 async fn tunnels_listening() -> bool {
     tokio::task::spawn_blocking(|| {
         local_listening(TOR_SOCKS)
-            || local_listening(WARP_DIRECT_PORT)
+            || local_listening(WARP_PORT)
             || local_listening(PSIPHON_HTTP)
             || local_listening(LANTERN_HTTP)
             || local_listening(LANTERN_SOCKS)
@@ -1376,11 +1460,11 @@ async fn disconnect_tunnels() {
     if local_listening(TOR_SOCKS) || local_listening(TOR_CONTROL) {
         stop_tor().await;
     }
-    if local_listening(WARP_DIRECT_PORT) || st().lock().is_ok_and(|g| g.warp_child.is_some()) {
+    if local_listening(WARP_PORT) || st().lock().is_ok_and(|g| g.warp_tunnel) {
         if let Ok(mut g) = st().lock() {
             g.warp_tunnel = false;
         }
-        warp_direct_stop().await;
+        stop_warp().await;
     }
     if local_listening(PSIPHON_HTTP) || st().lock().is_ok_and(|g| g.psiphon_child.is_some()) {
         stop_psiphon().await;
@@ -1425,7 +1509,7 @@ pub(self) fn plan_switch(previous: &str, next: &str, live: bool) -> SwitchPlan {
 /// after a saved list has to reach the new list (Settings re-selects SOCKS to apply it).
 pub(self) fn mode_port(mode: &str) -> Option<u16> {
     match mode {
-        "WARP" => Some(WARP_DIRECT_PORT),
+        "WARP" => Some(WARP_PORT),
         "TOR" => Some(TOR_SOCKS),
         "PSIPHON" => Some(psiphon::http_port()),
         "LANTERN" => Some(lantern::http_port()),
@@ -1636,13 +1720,28 @@ pub(crate) fn touch_lock() {
     }
 }
 
-/// "Rotate until it works", past the normal attempt budget: a short fixed pause between tries so
-/// back-to-back WARP registrations and probe sessions do not run Cloudflare into 429s.
-pub(crate) const FOREVER_PAUSE: Duration = Duration::from_secs(2);
+/// "Rotate until it works", past the normal attempt budget: the pause between tries grows
+/// exponentially (2s, 4s, 8s … capped at 2 min) so a long run of spent exits cannot hammer WARP
+/// registrations or probe sessions into Cloudflare 429s a few seconds apart. The first pause
+/// keeps the historical 2s so a single retry after the budget still feels instant.
+pub(crate) const FOREVER_PAUSE_BASE: Duration = Duration::from_secs(2);
+pub(crate) const FOREVER_PAUSE_MAX: Duration = Duration::from_secs(120);
 
-/// Waits `FOREVER_PAUSE`, returning at once when Stop cancels the rotation.
-pub(crate) async fn forever_pause(cancel_at: u64) {
-    let _ = cancellable_sleep(FOREVER_PAUSE, Some(cancel_at)).await;
+/// Pause before forever-try number `over + 1` (0-based count of tries already past the budget):
+/// exponential from `FOREVER_PAUSE_BASE`, capped at `FOREVER_PAUSE_MAX`. A non-limit outcome
+/// ("failed": the exit could not even be tested) waits one extra step: retrying an untestable
+/// exit at the fastest cadence just re-probes the same breakage.
+pub(crate) fn forever_pause_for(over: i64, limited: bool) -> Duration {
+    let step = over.max(0) + i64::from(!limited);
+    FOREVER_PAUSE_BASE
+        .checked_mul(1u32.checked_shl(step.min(20) as u32).unwrap_or(u32::MAX))
+        .filter(|d| *d <= FOREVER_PAUSE_MAX)
+        .unwrap_or(FOREVER_PAUSE_MAX)
+}
+
+/// Waits the backoff pause for forever-try `over + 1`, returning at once when Stop cancels.
+pub(crate) async fn forever_pause_for_try(over: i64, limited: bool, cancel_at: u64) {
+    let _ = cancellable_sleep(forever_pause_for(over, limited), Some(cancel_at)).await;
 }
 
 fn switch_lock() -> &'static tokio::sync::Mutex<()> {
@@ -1680,6 +1779,9 @@ fn save_none() {
     update_saved(|s| {
         s.mode = "NONE".into();
         s.auto_route = false;
+        // NONE is an explicit stop: an unlimited-rotation opt-in must not survive it, or the
+        // next Auto pick resurrects the loop the person just cut. Re-enabling is a fresh opt-in.
+        s.rotate_forever = false;
     });
 }
 
@@ -1757,6 +1859,14 @@ fn local_status(mode: &str) -> Value {
 /// * clicked twice quickly → the newest click wins, the stale one returns `superseded` instead of
 ///   opening a second tunnel on the port the new mode needs.
 pub async fn switch_mode(next: String) -> Result<Value, String> {
+    set_auto_blocked(false);
+    switch_mode_inner(next, true).await
+}
+
+/// Auto's own route switches run inside a rotation that owns a cancel token. Bumping the token
+/// there made `rotate_until_answer_from` / the watch loop see their own hand-off as a user cancel
+/// and abandon a live fallback, so only explicit user switches cancel rotations.
+async fn switch_mode_inner(next: String, cancel_active_rotation: bool) -> Result<Value, String> {
     let started = Instant::now();
     let next = next.trim().to_ascii_uppercase();
     let mode = if next.is_empty() { "NONE".to_string() } else { next };
@@ -1771,7 +1881,7 @@ pub async fn switch_mode(next: String) -> Result<Value, String> {
     let previous = load_saved().mode;
     // A watch wait or rotation loop belongs to the route being left (or to a route that NONE
     // removes entirely). Cancel it before the switch so its frozen countdown cannot outlive it.
-    if mode == "NONE" || mode != previous {
+    if cancel_active_rotation && (mode == "NONE" || mode != previous) {
         cancel_rotation();
     }
     // For NONE, "live" is the opposite question: is there anything left to put down?
@@ -1836,10 +1946,8 @@ pub async fn leave_mode(previous: String, next: String) -> Result<Value, String>
     if previous == "WARP" {
         if let Ok(mut g) = st().lock() {
             g.warp_tunnel = false;
-            g.warp_client_failed = false;
         }
-        warp_direct_stop().await;
-        warp::restore_client_mode().await;
+        stop_warp().await;
     } else if previous == "TOR" {
         // Tor is worth keeping warm across a switch to another tunnel: coming back is instant
         // instead of a fresh 7 second bootstrap. Going to NONE is a disconnect, so it dies.
@@ -1861,24 +1969,20 @@ pub async fn leave_mode(previous: String, next: String) -> Result<Value, String>
     Ok(js::undefined())
 }
 
-/// Shuts down background child processes (`tor.exe`, `wireproxy.exe`) on desktop exit.
+/// Shuts down background child processes (`tor.exe`, Psiphon, Lantern) and the in-process WARP
+/// tunnel on desktop exit.
 pub fn shutdown_children() -> Result<Value, String> {
-    // Quitting on WARP through the Cloudflare app gives the person their app back the way it was.
-    // A thread of its own, because the caller may already be inside a runtime.
-    if st().lock().ok().is_some_and(|g| g.warp_client_prev.is_some()) {
-        let _ = std::thread::spawn(|| crate::watch::runtime().block_on(warp::restore_client_mode())).join();
-    }
-    let (tor, warp, psiphon, lantern) = if let Ok(mut g) = st().lock() {
+    crate::warp_tunnel::stop_active();
+    let (tor, psiphon, lantern) = if let Ok(mut g) = st().lock() {
         (
             g.tor_child.take(),
-            g.warp_child.take(),
             g.psiphon_child.take(),
             g.lantern_child.take(),
         )
     } else {
-        (None, None, None, None)
+        (None, None, None)
     };
-    for mut c in [tor, warp, psiphon, lantern].into_iter().flatten() {
+    for mut c in [tor, psiphon, lantern].into_iter().flatten() {
         if c.try_wait().ok().flatten().is_none() {
             let _ = c.kill();
             let _ = c.wait();
@@ -1915,13 +2019,7 @@ pub async fn check_ip() -> Result<Value, String> {
     // Lantern above already restart only a core that is gone, and WARP was the one that did not —
     // it reconnected from here whenever the probe failed, which hands out a new address and breaks a
     // session that was counting on the old one, every 15 s if the upstream was flaky.
-    let warp_down = st()
-        .lock()
-        .map(|g| {
-            let port = if g.warp_tunnel { WARP_DIRECT_PORT } else { WARP_PORT };
-            !local_listening(port)
-        })
-        .unwrap_or(false);
+    let warp_down = !local_listening(warp::warp_live_port());
     // With the tunnel still up, a failed probe is retried before it is reported as "not
     // connected": roaming between access points or a laptop waking up drops one curl, and a red bar
     // sends the person to Fix connection for a tunnel that never went down.
@@ -2020,6 +2118,7 @@ pub fn reset_for_stop() {
     stop_generation_epoch().fetch_add(1, Ordering::SeqCst);
     cancel_rotation();
     crate::watch::reset_watch_state();
+    let _ = crate::watch::clear_after_stop();
     pending_take_all();
     clear_status();
 }
@@ -2207,14 +2306,20 @@ pub(crate) async fn rotate_until_answer_from(
     }
     let rotated = net["ok"].as_bool() == Some(true);
     if !rotated {
-        net["mode"] = Value::String(if before.is_empty() { "WARP".into() } else { before });
+        net["mode"] = Value::String(if before.is_empty() { "WARP".into() } else { before.clone() });
         if net["rateLimited"].as_bool() == Some(true) {
             if load_saved().auto_route
                 && let Some(command) = cli_command()
                 && let Some(next) = auto_next(&command).await
             {
-                return Ok(next);
+                if next["ok"].as_bool() == Some(true)
+                    || next["superseded"].as_bool() == Some(true)
+                    || next["stopped"].as_bool() == Some(true)
+                {
+                    return Ok(next);
+                }
             }
+            net["tries"] = Value::from((base + 1) as u64);
             return Ok(net);
         }
     }
@@ -2257,39 +2362,32 @@ pub(crate) async fn rotate_until_answer_from(
         let forever = load_saved().rotate_forever;
         let next_try = tries + 1;
         if forever && tries >= last_try {
-            let reason = if state == "limit" { "IP limited" } else { "IP failed" };
+            let limited = state == "limit";
+            let reason = if limited { "IP limited" } else { "IP failed" };
+            let pause = forever_pause_for(tries - last_try, limited);
             emit_rotate_progress(
                 tries,
                 budget,
                 forever,
-                format!("{reason}, waiting 2s before {}…", attempt_label(next_try, budget, forever)),
+                format!(
+                    "{reason}, waiting {}s before {}…",
+                    pause.as_secs(),
+                    attempt_label(next_try, budget, forever)
+                ),
                 net["ip"].as_str().map(ToOwned::to_owned),
             );
-            forever_pause(cancel_at).await;
+            forever_pause_for_try(tries - last_try, limited, cancel_at).await;
             if rotation_cancelled(cancel_at) {
                 continue;
             }
         }
-        if route_is_spent(fails, limit_streak, load_saved().auto_route) {
-            if !forever {
-                break;
-            }
-            if let Some(next) = auto_next(&command).await {
-                if next["superseded"].as_bool() == Some(true) {
-                    return Ok(next);
-                }
-                if next["ok"].as_bool() == Some(true) {
-                    net = next;
-                    state = "ok".to_string();
-                    break;
-                }
-            }
-            fails = 0;
-            limit_streak = 0;
-            if cancellable_sleep(Duration::from_secs(1), Some(cancel_at)).await {
-                return Ok(stopped_value(load_saved().mode));
-            }
-            continue;
+        // A fixed budget belongs to the route the person set (or Auto's current route): spending
+        // the remaining attempts is how a transient failure or a run of limited exits still gets
+        // searched. Only an unlimited loop hands over early, and even then the hand-off below is
+        // the single place that changes route -- calling auto_next from inside the loop used to
+        // cancel the rotation it was running in.
+        if forever && route_is_spent(fails, limit_streak, load_saved().auto_route) {
+            break;
         }
         let cur_mode = load_saved().mode;
         let mode_lbl = probe::mode_label(&cur_mode);
@@ -2332,7 +2430,12 @@ pub(crate) async fn rotate_until_answer_from(
                 if load_saved().auto_route
                     && let Some(next) = auto_next(&command).await
                 {
-                    return Ok(next);
+                    if next["ok"].as_bool() == Some(true)
+                        || next["superseded"].as_bool() == Some(true)
+                        || next["stopped"].as_bool() == Some(true)
+                    {
+                        return Ok(next);
+                    }
                 }
                 net["mode"] = Value::String(load_saved().mode);
                 net["tries"] = Value::from(tries as u64);
@@ -2380,19 +2483,23 @@ pub(crate) async fn rotate_until_answer_from(
         && let Some(next) = auto_next(&command).await
     {
         net = next;
-        if net["superseded"].as_bool() == Some(true) {
+        if net["superseded"].as_bool() == Some(true) || net["stopped"].as_bool() == Some(true) {
             return Ok(net);
         }
-        let said = net["message"].as_str().unwrap_or_default().to_string();
-        net["message"] = Value::String(format!(
-            "Auto: {} had no clean address, so {} took over. {said}",
-            probe::mode_label(&spent),
-            probe::mode_label(&load_saved().mode)
-        ));
-        net["checked"] = Value::Bool(true);
-        net["mode"] = Value::String(load_saved().mode);
-        return Ok(net);
+        if net["ok"].as_bool() == Some(true) {
+            let said = net["message"].as_str().unwrap_or_default().to_string();
+            net["message"] = Value::String(format!(
+                "Auto: {} had no clean address, so {} took over. {said}",
+                probe::mode_label(&spent),
+                probe::mode_label(&load_saved().mode)
+            ));
+            net["checked"] = Value::Bool(true);
+            net["mode"] = Value::String(load_saved().mode);
+            return Ok(net);
+        }
     }
+    let final_ok = state == "ok";
+    net["ok"] = Value::Bool(final_ok);
     net["checked"] = Value::Bool(true);
     net["tries"] = Value::from(tries as u64);
     let label = net["message"].as_str().unwrap_or_default().to_string();
@@ -2408,8 +2515,12 @@ pub(crate) async fn rotate_until_answer_from(
         _ => format!("{label} — the new address could not be tested."),
     });
     if state == "limit" {
-        net["ok"] = Value::Bool(false);
         net["limited"] = Value::Bool(true);
+    }
+    if !final_ok {
+        // A rotation that was never proven to answer must not look like success: callers use
+        // `ok` to decide whether it is safe to wake a chat on this exit.
+        net["limited"] = Value::Bool(state == "limit" || net["limited"].as_bool() == Some(true));
     }
     net["mode"] = Value::String(load_saved().mode);
     Ok(net)
@@ -2423,80 +2534,181 @@ pub const AUTO_ORDER: [&str; 4] = ["WARP", "PSIPHON", "TOR", "LANTERN"];
 /// Remembers whether the person picked Auto. Every explicit mode pick turns it off.
 pub fn set_auto_route(on: bool) -> Result<Value, String> {
     update_saved(|s| s.auto_route = on);
+    if !on {
+        set_auto_blocked(false);
+    }
     Ok(js::undefined())
+}
+
+/// The order Auto tries routes: the saved route first when it is one of `AUTO_ORDER`, then the
+/// rest, each exactly once.
+pub(self) fn auto_route_plan(preferred: Option<&str>) -> Vec<&'static str> {
+    let mut plan: Vec<&'static str> = Vec::with_capacity(AUTO_ORDER.len());
+    if let Some(p) = preferred
+        && let Some(found) = AUTO_ORDER.iter().copied().find(|m| *m == p)
+    {
+        plan.push(found);
+    }
+    for mode in AUTO_ORDER {
+        if !plan.contains(&mode) {
+            plan.push(mode);
+        }
+    }
+    plan
+}
+
+fn auto_all_failed_value(fail_closed: bool, mode: &str) -> Value {
+    if fail_closed {
+        serde_json::json!({
+            "ok": false,
+            "limited": false,
+            "blocked": true,
+            "message": "Auto: no route connected. Fail-closed is on, so the connection stays blocked instead of going direct.",
+            "mode": mode,
+        })
+    } else {
+        serde_json::json!({
+            "ok": false,
+            "limited": false,
+            "blocked": false,
+            "message": "Auto: no route connected, so the connection is direct.",
+            "mode": "NONE",
+        })
+    }
+}
+
+/// Startup Auto check: takes the engine lock, or records why it skipped instead of failing silent.
+async fn auto_at_startup(stop_gen: u64, preferred: Option<String>) {
+    if stop_changed(stop_gen) || is_stopped() {
+        return;
+    }
+    let epoch_val = lock(Some("auto at startup".into()), None).unwrap_or(Value::Null);
+    let Some(epoch) = epoch_val.as_f64() else {
+        if !stop_changed(stop_gen) && !is_stopped() {
+            let _ = auto_status(
+                "Auto: another action is changing the network; startup search skipped".into(),
+                None,
+                None,
+            );
+        }
+        return;
+    };
+    if !stop_changed(stop_gen) && !is_stopped() {
+        let _ = auto_connect_preferring(preferred, Some(stop_gen)).await;
+    }
+    let _ = unlock_epoch(epoch);
 }
 
 /// "Auto": the first route of `AUTO_ORDER` that connects, and Direct when none does — unless
 /// fail-closed is on, in which case no route also means no egress at all.
 pub async fn auto_connect() -> Result<Value, String> {
+    auto_connect_preferring(None, None).await
+}
+
+async fn auto_connect_preferring(
+    preferred: Option<String>,
+    startup: Option<u64>,
+) -> Result<Value, String> {
     let stop_gen = stop_generation();
     let start = switch_ticket();
     let entry_mode = load_saved().mode;
-    for mode in AUTO_ORDER {
-        // A WARP that is still coming up often fails its first connect.
-        for _ in 0..if mode == "WARP" { 2 } else { 1 } {
-            // A None that cut in between two tries ends the search too: its ticket is older than the next try's.
-            if cut_after(start) {
-                return Ok(superseded());
-            }
-            if stop_changed(stop_gen) {
-                return Ok(stopped_value(load_saved().mode));
-            }
-            let mut v = switch_mode(mode.into()).await?;
-            if stop_changed(stop_gen) {
-                return Ok(stopped_value(load_saved().mode));
-            }
-            // A newer click took over: that pick wins, Auto stops here.
-            if v["superseded"].as_bool() == Some(true) {
-                return Ok(v);
-            }
-            if v["ok"].as_bool() == Some(true) {
-                set_auto_route(true)?;
-                let said = v["message"].as_str().unwrap_or_default().to_string();
-                v["message"] = Value::String(format!("Auto: {} — {said}", probe::mode_label(mode)));
-                v["mode"] = Value::String(mode.into());
-                return Ok(v);
-            }
+    let plan = auto_route_plan(preferred.as_deref());
+    let cancelled = |cut: Option<u64>| {
+        cut.is_some_and(|g| stop_changed(g)) || stop_changed(stop_gen) || is_stopped()
+    };
+    set_auto_blocked(false);
+    for mode in plan {
+        if cancelled(startup) || cut_after(start) {
+            return Ok(superseded_or_stopped(startup, start, stop_gen));
+        }
+        let _ = auto_status(
+            format!("Auto: checking {}…", probe::mode_label(mode)),
+            None,
+            None,
+        );
+        // One attempt per route: connect_warp already walks endpoints and waits for the proxy.
+        // Retrying a dead WARP doubled the delay before Psiphon or Lantern got a turn.
+        let v = match switch_mode_inner(mode.into(), false).await {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if cancelled(startup) {
+            return Ok(superseded_or_stopped(startup, start, stop_gen));
+        }
+        // A newer click took over: that pick wins, Auto stops here.
+        if v["superseded"].as_bool() == Some(true) {
+            return Ok(v);
+        }
+        if v["ok"].as_bool() == Some(true) {
+            set_auto_blocked(false);
+            set_auto_route(true)?;
+            let said = v["message"].as_str().unwrap_or_default().trim().to_string();
+            let label = probe::mode_label(mode);
+            let msg = if said.is_empty() {
+                format!("Auto: {label} active")
+            } else {
+                format!("Auto: {label} — {said}")
+            };
+            let _ = auto_status(msg.clone(), Some(true), None);
+            let mut out = v;
+            out["message"] = Value::String(msg);
+            out["mode"] = Value::String(mode.into());
+            return Ok(out);
         }
     }
-    if cut_after(start) {
-        return Ok(superseded());
-    }
-    if stop_changed(stop_gen) {
-        return Ok(stopped_value(load_saved().mode));
+    if cancelled(startup) || cut_after(start) {
+        return Ok(superseded_or_stopped(startup, start, stop_gen));
     }
     if load_saved().fail_closed {
-        // No route connected and fail-closed is on: put back the route the person had before Auto
-        // tried (it may still answer later), and never persist NONE — the gate goes direct only in
-        // NONE, so landing there would leak the real address.
-        if entry_mode != "NONE" {
-            let back = switch_mode(entry_mode.clone()).await?;
-            if stop_changed(stop_gen) {
-                return Ok(stopped_value(load_saved().mode));
+        // No route connected and fail-closed is on: never persist NONE — the gate goes direct only
+        // in NONE — and do not reconnect the dead route again. Restore the saved route the person
+        // came in with when it was a real route; from NONE the last tried route stays saved. Either
+        // way the saved mode is non-NONE so the gate keeps refusing egress, while the result and
+        // `auto_blocked` say plainly that nothing is connected.
+        let restored = if entry_mode != "NONE" {
+            if load_saved().mode != entry_mode {
+                update_saved(|s| s.mode = entry_mode.clone());
             }
-            if back["superseded"].as_bool() == Some(true) {
-                return Ok(back);
-            }
-        }
+            entry_mode
+        } else {
+            load_saved().mode
+        };
+        drop_gate_tunnels();
+        bump_egress_epoch();
         set_auto_route(true)?;
-        return Ok(serde_json::json!({
-            "ok": false,
-            "limited": false,
-            "message": "Auto: no route connected. Fail-closed is on, so the connection stays blocked instead of going direct.",
-            "mode": load_saved().mode,
-        }));
+        set_auto_blocked(true);
+        let out = auto_all_failed_value(true, &restored);
+        if let Some(msg) = out["message"].as_str() {
+            let _ = auto_status(msg.to_string(), Some(true), None);
+        }
+        return Ok(out);
     }
-    let mut v = switch_mode("NONE".into()).await?;
-    if stop_changed(stop_gen) {
-        return Ok(stopped_value(load_saved().mode));
+    set_auto_blocked(false);
+    let mut v = switch_mode_inner("NONE".into(), false).await?;
+    if cancelled(startup) {
+        return Ok(superseded_or_stopped(startup, start, stop_gen));
     }
     if v["superseded"].as_bool() == Some(true) {
         return Ok(v);
     }
     set_auto_route(true)?;
-    v["message"] = Value::String("Auto: no route connected, so the connection is direct.".into());
+    let msg = "Auto: no route connected, so the connection is direct.";
+    let _ = auto_status(msg.into(), Some(true), None);
+    v["message"] = Value::String(msg.into());
     v["mode"] = Value::String("NONE".into());
+    v["blocked"] = Value::Bool(false);
     Ok(v)
+}
+
+fn superseded_or_stopped(startup: Option<u64>, start: u64, stop_gen: u64) -> Value {
+    if cut_after(start) {
+        superseded()
+    } else if startup.is_some_and(|g| stop_changed(g)) || stop_changed(stop_gen) || is_stopped()
+    {
+        stopped_value(load_saved().mode)
+    } else {
+        superseded()
+    }
 }
 
 /// Auto only: the next route of `AUTO_ORDER`, after the one in use, that connects and whose address
@@ -2512,7 +2724,7 @@ pub(super) async fn auto_next(command: &[String]) -> Option<Value> {
         if stop_changed(stop_gen) {
             return Some(stopped_value(load_saved().mode));
         }
-        let Ok(v) = switch_mode((*mode).into()).await else {
+        let Ok(v) = switch_mode_inner((*mode).into(), false).await else {
             if stop_changed(stop_gen) {
                 return Some(stopped_value(load_saved().mode));
             }
@@ -2528,6 +2740,7 @@ pub(super) async fn auto_next(command: &[String]) -> Option<Value> {
             if stop_changed(stop_gen) {
                 return Some(stopped_value(load_saved().mode));
             }
+            set_auto_blocked(false);
             return Some(remember_result(v));
         }
     }
@@ -2537,7 +2750,24 @@ pub(super) async fn auto_next(command: &[String]) -> Option<Value> {
     if stop_changed(stop_gen) {
         return Some(stopped_value(load_saved().mode));
     }
-    let _ = switch_mode(current).await;
+    if load_saved().fail_closed {
+        // Keep the route the person was on saved (without a pointless reconnect), so the gate
+        // stays blocked instead of leaking direct, and make the blocked state visible.
+        if load_saved().mode != current {
+            update_saved(|s| s.mode = current.clone());
+            drop_gate_tunnels();
+            bump_egress_epoch();
+        }
+        set_auto_blocked(true);
+        let _ = auto_status(
+            "Auto: no route is working. Fail-closed keeps traffic blocked until a route answers."
+                .into(),
+            Some(true),
+            None,
+        );
+        return None;
+    }
+    let _ = switch_mode_inner(current, false).await;
     if stop_changed(stop_gen) {
         return Some(stopped_value(load_saved().mode));
     }
@@ -2643,6 +2873,7 @@ fn auto_status_unchecked(
     time_str: Option<String>,
 ) -> Result<Value, String> {
     if let Ok(mut g) = st().lock() {
+        ensure_notes_loaded(&mut g);
         g.auto_note = if done == Some(true) {
             let suffix = time_str
                 .filter(|s| !s.is_empty())
@@ -2657,6 +2888,7 @@ fn auto_status_unchecked(
             if g.notes.len() > 20 {
                 g.notes.pop_front();
             }
+            save_notes(&g);
         }
     }
     Ok(js::undefined())
@@ -2664,33 +2896,44 @@ fn auto_status_unchecked(
 
 /// Recent status lines plus the tail of the WARP and Tor logs, as plain text for "Copy diagnostics".
 pub fn diagnostics_logs() -> Result<Value, String> {
-    fn tail(path: PathBuf) -> String {
-        let text = std::fs::read_to_string(path).unwrap_or_default();
+    fn tail(path: std::path::PathBuf) -> String {
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
         let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
         if lines.is_empty() {
             return "  (none)".into();
         }
-        lines[lines.len().saturating_sub(20)..]
-            .iter()
-            .map(|l| format!("  {l}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-    let now = now_ms();
-    let notes = st()
-        .lock()
-        .map(|g| {
-            g.notes
+        // The log survives restarts; its age tells a fresh attempt apart from an old one whose
+        // last lines still read "Interface state was Down, requested Up, now Up".
+        let header = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .map(|d| format!("  (last write: {} ago)\n", format_age(d.as_secs_f64())))
+            .unwrap_or_default();
+        format!(
+            "{header}{}",
+            lines[lines.len().saturating_sub(20)..]
                 .iter()
-                .map(|(t, s)| format!("  {}s ago: {s}", ((now - t) / 1000.0).max(0.0).round()))
+                .map(|l| format!("  {l}"))
                 .collect::<Vec<_>>()
                 .join("\n")
-        })
-        .unwrap_or_default();
+        )
+    }
+    let now = now_ms();
+    let notes = if let Ok(mut g) = st().lock() {
+        ensure_notes_loaded(&mut g);
+        g.notes
+            .iter()
+            .map(|(t, s)| format!("  {} ago: {s}", format_age((now - t) / 1000.0)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        String::new()
+    };
     let notes = if notes.is_empty() { "  (none)".into() } else { notes };
     Ok(Value::String(format!(
         "recent status:\n{notes}\nWARP log:\n{}\nTor log:\n{}",
-        tail(state_dir().join("warp-direct.log")),
+        tail(warp::log_path()),
         tail(user_data_dir().join("tor").join("tor.log"))
     )))
 }
@@ -2900,6 +3143,20 @@ pub async fn resume_session(session_id: String) -> Result<Value, String> {
     resume_session_impl(session_id).await
 }
 
+/// Resumes a session unless `cancel_at` has been invalidated by Stop/Cancel.
+pub async fn resume_session_cancellable(
+    session_id: String,
+    cancel_at: Option<u64>,
+) -> Result<Value, String> {
+    probe::resume_session_cancellable_impl(session_id, cancel_at).await
+}
+
+/// Returns `true` once if the last `resume_session` aborted because compaction hit
+/// `provider.free-limit`; the watch loop then re-queues the chat for another rotation.
+pub(crate) fn take_compact_limit_failure(session_id: &str) -> bool {
+    probe::take_compact_limit_failure(session_id)
+}
+
 /// Port of `decide` (`infinite.ts:1754`).
 pub fn decide(state: Value) -> Result<Value, String> {
     let now = state["now"].as_f64().unwrap_or(0.0);
@@ -2966,16 +3223,6 @@ pub fn warp_registration_blocked() -> bool {
 /// Remaining milliseconds of Cloudflare WARP registration HTTP 429 cooldown.
 pub fn warp_registration_blocked_remaining_ms() -> u64 {
     warp::registration_blocked_remaining_ms()
-}
-
-/// Returns true when the Cloudflare WARP desktop CLI (`warp-cli`) is installed.
-pub fn warp_client_installed() -> bool {
-    warp::client_installed()
-}
-
-/// Restores the Cloudflare WARP desktop app to the mode it had before this engine switched it.
-pub async fn restore_warp_client_mode() {
-    warp::restore_client_mode().await;
 }
 
 /// Reverts trailing barren resume/"continue" attempts before sending another resume.
@@ -3058,7 +3305,7 @@ mod tests {
         assert_eq!(plan_switch("TOR", "WARP", true), SwitchPlan::Move);
         assert_eq!(plan_switch("WARP", "NONE", true), SwitchPlan::Move);
         // Local ports are the ones the engine binds; remote modes have none to probe.
-        assert_eq!(mode_port("WARP"), Some(super::WARP_DIRECT_PORT));
+        assert_eq!(mode_port("WARP"), Some(super::WARP_PORT));
         assert_eq!(mode_port("TOR"), Some(super::TOR_SOCKS));
         assert_eq!(mode_port("SOCKS"), None);
         assert_eq!(mode_port("PROXY"), None);
@@ -3386,8 +3633,24 @@ mod tests {
         super::cancel_rotation();
         let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         let t = std::time::Instant::now();
-        rt.block_on(super::forever_pause(tok));
-        assert!(t.elapsed() < super::FOREVER_PAUSE);
+        rt.block_on(super::forever_pause_for_try(0, true, tok));
+        assert!(t.elapsed() < super::FOREVER_PAUSE_BASE);
+    }
+
+    #[test]
+    fn forever_backoff_grows_and_caps_instead_of_a_fixed_2s_cadence() {
+        use std::time::Duration;
+        // A real limit backs off 2s, 4s, 8s … and never hammers past the 2 min cap.
+        assert_eq!(super::forever_pause_for(0, true), Duration::from_secs(2));
+        assert_eq!(super::forever_pause_for(1, true), Duration::from_secs(4));
+        assert_eq!(super::forever_pause_for(2, true), Duration::from_secs(8));
+        assert_eq!(super::forever_pause_for(5, true), Duration::from_secs(64));
+        assert_eq!(super::forever_pause_for(6, true), Duration::from_secs(120));
+        assert_eq!(super::forever_pause_for(60, true), Duration::from_secs(120));
+        // An exit that could not be tested ("failed") starts one step slower.
+        assert_eq!(super::forever_pause_for(0, false), Duration::from_secs(4));
+        assert!(super::forever_pause_for(0, false) > super::forever_pause_for(0, true));
+        assert_eq!(super::forever_pause_for(-3, true), Duration::from_secs(2));
     }
 
     #[test]
@@ -3446,5 +3709,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!first.is_empty());
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn auto_route_plan_tries_the_saved_route_first_once() {
+        assert_eq!(
+            super::auto_route_plan(Some("WARP")),
+            vec!["WARP", "PSIPHON", "TOR", "LANTERN"]
+        );
+        assert_eq!(
+            super::auto_route_plan(Some("LANTERN")),
+            vec!["LANTERN", "WARP", "PSIPHON", "TOR"]
+        );
+        assert_eq!(
+            super::auto_route_plan(Some("TOR")),
+            vec!["TOR", "WARP", "PSIPHON", "LANTERN"]
+        );
+        assert_eq!(
+            super::auto_route_plan(None),
+            vec!["WARP", "PSIPHON", "TOR", "LANTERN"]
+        );
+    }
+
+    #[test]
+    fn auto_all_failed_result_is_blocked_and_never_none_when_fail_closed() {
+        let blocked = super::auto_all_failed_value(true, "LANTERN");
+        assert_eq!(blocked["ok"], false);
+        assert_eq!(blocked["blocked"], true);
+        assert_eq!(blocked["mode"], "LANTERN");
+        let direct = super::auto_all_failed_value(false, "WARP");
+        assert_eq!(direct["blocked"], false);
+        assert_eq!(direct["mode"], "NONE");
+    }
+
+    #[test]
+    fn diagnostics_age_labels_stay_compact() {
+        assert_eq!(super::format_age(12.0), "12s");
+        assert_eq!(super::format_age(605.0), "10m");
+        assert_eq!(super::format_age(7205.0), "2h");
     }
 }

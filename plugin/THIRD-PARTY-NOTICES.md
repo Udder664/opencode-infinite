@@ -18,8 +18,14 @@ time from their official sources and verify their checksums:
 - **Tor Expert Bundle** (Tor, pluggable transports and GeoIP data) — The Tor Project —
   BSD-3-Clause — <https://www.torproject.org/> —
   <https://gitlab.torproject.org/tpo/core/tor>
-- **wireproxy** — wireproxy contributors — ISC — <https://github.com/windtf/wireproxy>
 - **Psiphon tunnel core** — Psiphon Inc. — GPL-3.0 — <https://github.com/Psiphon-Labs/psiphon-tunnel-core>
+
+
+Built-in WARP support in the sidecar uses **boringtun** (BSD-3-Clause,
+<https://github.com/cloudflare/boringtun>) and **smoltcp** (0BSD,
+<https://github.com/smoltcp-rs/smoltcp>), together with their transitive dependencies
+(permissively licensed under MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause or 0BSD). No external
+`wireproxy` binary is downloaded or required.
 
 OpenCode itself is installed separately by its official installer or standalone build and is not
 part of this plugin release.

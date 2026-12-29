@@ -3,17 +3,17 @@
 One-command Windows x64 installer for an OpenCode Infinite plugin release.
 
 Original project by jeko (jeko1107): https://gitlab.com/jekooo/opencode-infinite
-This plugin fork is maintained by Udder664; the original author is not responsible for
-changes made in this fork.
+This plugin fork is maintained by Udder664 and is developed with AI assistance (OpenCode coding
+agents); the original author is not responsible for changes made in this fork.
 
   1. resolves the latest plugin-v* GitHub release (or -Version, or a local -Archive),
   2. downloads opencode-infinite-plugin-<version>-windows-x64.zip and verifies its SHA-256,
   3. installs the official OpenCode standalone build when opencode is not already available,
   4. extracts the plugin into %LOCALAPPDATA%\Programs\opencode-infinite-plugin, keeping
      downloaded helper binaries and existing settings across upgrades,
-  5. runs plugin\install.ps1 -SkipBuild, which downloads Tor, WARP/wireproxy and Psiphon from
-     their official sources when missing, seeds the default Infinite settings and registers
-     the plugin in %USERPROFILE%\.config\opencode\opencode.json,
+  5. runs plugin\install.ps1 -SkipBuild, which downloads Tor and Psiphon from their official
+     sources when missing (WARP is built into the sidecar), seeds the default Infinite settings
+     and registers the plugin in %USERPROFILE%\.config\opencode\opencode.json,
   6. offers to install kitty (win-kitty, unofficial native Windows 11 port by ecstra, GPLv3)
      and creates Start menu/Desktop shortcuts that open OpenCode in kitty.
 
@@ -23,7 +23,7 @@ Usage:
   powershell -NoProfile -ExecutionPolicy Bypass -File .\plugin\install-release.ps1 -Archive .\opencode-infinite-plugin-0.8.0-windows-x64.zip -Checksum .\opencode-infinite-plugin-0.8.0-windows-x64.zip.sha256
 
 Options:
-  -Version X.Y.Z        install a specific plugin-v* release
+  -Version X.Y.Z        install a specific fork plugin-v* release
   -InstallDir PATH      install folder (default %LOCALAPPDATA%\Programs\opencode-infinite-plugin)
   -Archive FILE         install a local release ZIP instead of downloading a GitHub release
   -Checksum FILE        optional .sha256 file for -Archive
@@ -31,7 +31,7 @@ Options:
   -Smoke                run the sidecar control API smoke test
   -SkipRegister         do not create Infinite settings or register the plugin
   -SkipOpenCode         do not install OpenCode when it is missing
-  -UpdateHelpers        re-download wireproxy, Psiphon and Tor even when present
+  -UpdateHelpers        re-download Psiphon and Tor even when present
   -InstallTerminal      install kitty without asking when it is missing
   -SkipTerminal         do not offer or install kitty; keep the console fallback
   -NoPrompt             never ask questions (kitty is skipped unless -InstallTerminal)
@@ -397,7 +397,8 @@ try {
 
     Write-Host ''
     Write-Host 'OpenCode Infinite - original project by jeko (jeko1107): https://gitlab.com/jekooo/opencode-infinite'
-    Write-Host 'This plugin fork is maintained by Udder664; the original author is not responsible for changes in it.'
+    Write-Host 'Upstream contributors include Richard-NDC and S1lent.'
+    Write-Host 'This plugin fork is maintained by Udder664 and developed with AI assistance; the original author is not responsible for changes in it.'
     Write-Host 'Windows terminal: kitty (win-kitty), Windows port by ecstra, based on kitty by Kovid Goyal - GPLv3.'
     Write-Host "Installation complete: $InstallDir" -ForegroundColor Green
     if (-not $Run) {

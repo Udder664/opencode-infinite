@@ -13,9 +13,14 @@ const lookMod = require("./look");
 const settings = require("./settings");
 const statusView = require("./status");
 const themes = require("./themes");
+const updateMod = require("./update");
 
 const POLL_MS = 4000;
 const EXTRAS_EVERY = 4; // polls between token/history refreshes (~16 s)
+const USAGE_DAYS = 30;
+const USAGE_REFRESH_MS = 60000; // local opencode.db scan is heavier than a sidecar poll
+const UPDATE_CHECK_MS = 6 * 60 * 60 * 1000;
+const UPDATE_RETRY_MS = 5 * 60 * 1000;
 
 module.exports = plugin.defineWindow((ctx) => {
     const Store = ctx.GetService("Store");
@@ -31,6 +36,12 @@ module.exports = plugin.defineWindow((ctx) => {
         Workspace = ctx.GetService("Workspace");
     } catch {
         Workspace = null;
+    }
+    let Process = null;
+    try {
+        Process = ctx.GetService("Process");
+    } catch {
+        Process = null;
     }
     // The control API wants a bearer token this half cannot read from disk, so it comes from the
     // server plugin over RPC. The first control call waits for it; a failed fetch is retried by the
@@ -86,6 +97,10 @@ module.exports = plugin.defineWindow((ctx) => {
         options: {},
         history: [],
         tokens: null,
+        usage: null,
+        usageError: "",
+        usageMetric: "tokens",
+        usageFetchedAt: 0,
         providers: null,
         providersNote: "",
         providersNoteOk: true,
@@ -103,6 +118,27 @@ module.exports = plugin.defineWindow((ctx) => {
         hostLookNote: "",
         hostLookOk: true,
         hostLookLoaded: false,
+        wallOpacity: 0,
+        wallImage: null,
+        wallMessage: "",
+        wallPicking: false,
+        update: {
+            status: "idle",
+            available: false,
+            version: "",
+            sha256: "",
+            error: "",
+            message: "",
+        },
+        updateNotes: {
+            version: "",
+            status: "idle",
+            name: "",
+            releasedAt: "",
+            description: "",
+            url: "",
+            error: "",
+        },
         actionMessage: "",
         actionOk: true,
         lockHolder: "",
@@ -125,11 +161,15 @@ module.exports = plugin.defineWindow((ctx) => {
     let agentsLoading = false;
     let providersLoading = false;
     let hostLookLoading = false;
+    let usageLoading = false;
     let sidecarGeneration = 0;
     let busyCount = 0;
     let pollFailures = 0;
     let loadQueue = Promise.resolve();
     let timer = null;
+    let updateTimer = null;
+    let updateChecking = false;
+    let lastUpdateCheck = 0;
     let themeChangedOff = null;
     let lookChangedOff = null;
 
@@ -156,7 +196,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 if (state.disposed) return;
                 if (!res || !res.ok) throw new Error((res && res.message) || "Rune look file was not written");
                 state.hostLookPath = res.path || state.hostLookPath;
-                state.hostLookNote = "Saved. Close and reopen OpenCode Rune to apply.";
+                state.hostLookNote = "Saved to the Infinite look file.";
                 state.hostLookOk = true;
                 changed.Fire();
             })
@@ -228,6 +268,19 @@ module.exports = plugin.defineWindow((ctx) => {
             themeChangedOff = Theme.Changed.Connect(() => {
                 themeInfo();
                 changed.Fire();
+                // A theme switch can tear down the overlay slot and leave state.wallImage
+                // pointing at a path the host no longer paints. Re-fetch when the cached
+                // image is missing or stale so the wallpaper comes back on its own.
+                if (
+                    typeof actions.previewWall === "function" &&
+                    lookMod.wallpaperNeedsLoad({
+                        bgPath: currentLook().bgPath,
+                        wallOpacity: state.wallOpacity,
+                        wallImagePath: state.wallImage && state.wallImage.path,
+                    })
+                ) {
+                    void actions.previewWall();
+                }
             });
         }
     } catch {
@@ -286,6 +339,152 @@ module.exports = plugin.defineWindow((ctx) => {
 
     actions.toast = toast;
 
+    // Checks the signed plugin-update manifest on GitHub. Failures are kept out of the UI
+    // (version row only) and never offer an update unless the RSA signature verifies.
+    actions.checkUpdate = async (force) => {
+        if (state.disposed || updateChecking) return;
+        if (state.update.status === "installing" || state.update.status === "installed") return;
+        const now = Date.now();
+        if (!force && now - lastUpdateCheck < UPDATE_RETRY_MS) return;
+        lastUpdateCheck = now;
+        updateChecking = true;
+        try {
+            const res = await updateMod.checkForUpdate(ctx.GetService("Http"), updateMod.VERSION);
+            if (state.disposed) return;
+            if (!res || !res.ok) {
+                state.update.error = String((res && res.error) || "update check failed");
+                state.update.status = state.update.available ? "available" : "error";
+            } else if (res.available) {
+                state.update.status = "available";
+                state.update.available = true;
+                state.update.version = res.version;
+                state.update.sha256 = res.sha256;
+                state.update.error = "";
+            } else {
+                state.update.status = "current";
+                state.update.available = false;
+                state.update.version = "";
+                state.update.sha256 = "";
+                state.update.error = "";
+            }
+            changed.Fire();
+        } catch (error) {
+            if (state.disposed) return;
+            state.update.error = hostLookError(error);
+            state.update.status = state.update.available ? "available" : "error";
+            changed.Fire();
+        } finally {
+            updateChecking = false;
+        }
+    };
+
+    actions.installUpdate = () => {
+        if (state.disposed) return;
+        const upd = state.update;
+        if (upd.status === "installing" || upd.status === "installed" || !upd.available || !upd.version || !upd.sha256) return;
+        if (!Process || typeof Process.Spawn !== "function") {
+            upd.error = "host Process service is unavailable";
+            toast("Update could not start: the app has no Process service.", "error");
+            changed.Fire();
+            return;
+        }
+        const target = upd.version;
+        try {
+            const handle = updateMod.startUpdate(Process, target, upd.sha256);
+            upd.status = "installing";
+            upd.error = "";
+            upd.message = "Downloading and installing v" + target;
+            changed.Fire();
+            toast("Updating to v" + target + ". Restart OpenCode when it finishes.");
+            if (handle && handle.Exited && typeof handle.Exited.Connect === "function") {
+                handle.Exited.Connect((exit) => {
+                    if (state.disposed) return;
+                    const code = exit && typeof exit.code === "number" ? exit.code : -1;
+                    if (code === 0) {
+                        state.update.status = "installed";
+                        state.update.available = false;
+                        state.update.message = "v" + target + " installed. Restart OpenCode to use it.";
+                        toast("v" + target + " installed. Restart OpenCode to use it.");
+                    } else {
+                        state.update.status = "available";
+                        const why = exit && exit.error ? String(exit.error) : "exit code " + code;
+                        state.update.error = "update failed (" + why + ")";
+                        state.update.message = "";
+                        toast("Update failed (" + why + "). See %TEMP%\\opencode-infinite-update.log", "error");
+                    }
+                    changed.Fire();
+                });
+            }
+        } catch (error) {
+            upd.status = "available";
+            upd.error = hostLookError(error);
+            toast("Update could not start: " + hostLookError(error), "error");
+            changed.Fire();
+        }
+    };
+
+    actions.loadUpdateNotes = async (version) => {
+        if (state.disposed) return;
+        const target = String(version || (state.update && state.update.version) || "").trim();
+        if (!updateMod.parseVersion(target)) return;
+        const notes = state.updateNotes;
+        if (notes.status === "loading" && notes.version === target) return;
+        notes.version = target;
+        notes.status = "loading";
+        notes.name = "";
+        notes.releasedAt = "";
+        notes.description = "";
+        notes.error = "";
+        notes.url = updateMod.releaseUrl(target);
+        changed.Fire();
+        try {
+            const res = await updateMod.fetchReleaseNotes(ctx.GetService("Http"), target);
+            if (state.disposed || state.updateNotes.version !== target) return;
+            if (res && res.ok && res.notes) {
+                notes.name = res.notes.name || "";
+                notes.releasedAt = res.notes.releasedAt || "";
+                notes.description = res.notes.description || "";
+                notes.url = res.notes.url || notes.url;
+                notes.error = "";
+                notes.status = "ready";
+            } else {
+                notes.status = "error";
+                notes.error = String((res && res.error) || "release notes could not be loaded");
+            }
+        } catch (error) {
+            if (state.disposed || state.updateNotes.version !== target) return;
+            notes.status = "error";
+            notes.error = hostLookError(error);
+        }
+        changed.Fire();
+    };
+
+    actions.openUpdateNotes = () => {
+        const upd = state.update || {};
+        if (!upd.available || !upd.version) return;
+        const notes = state.updateNotes;
+        const sameVersion = notes.version === upd.version;
+        if (!sameVersion || notes.status === "idle" || notes.status === "error") {
+            void actions.loadUpdateNotes(upd.version);
+        }
+        Dialog.Open("update");
+        changed.Fire();
+    };
+
+    actions.openReleasePage = () => {
+        const notes = state.updateNotes || {};
+        const target = notes.version || (state.update && state.update.version) || "";
+        if (!updateMod.parseVersion(target)) return;
+        const url = notes.url || updateMod.releaseUrl(target);
+        try {
+            if (typeof System.OpenExternal === "function") System.OpenExternal(url);
+        } catch (error) {
+            toast("Could not open the release page: " + hostLookError(error), "error");
+        }
+    };
+
+    actions.closeDialog = () => Dialog.Close();
+
     function refreshSettingsTab(tab) {
         if (tab === "personalization") void actions.loadHostLook();
         else if (tab === "providers") void actions.providersLoad();
@@ -304,6 +503,7 @@ module.exports = plugin.defineWindow((ctx) => {
         }
         state.settingsTab = tab;
         refreshSettingsTab(tab);
+        void actions.checkUpdate();
         Dialog.Open("settings");
         changed.Fire();
     };
@@ -324,6 +524,156 @@ module.exports = plugin.defineWindow((ctx) => {
         lookValue.Set(next);
         queueHostLook(patch);
         changed.Fire();
+    };
+
+    const wallpaperValue = Store.Value("infinite.wallpaper.opacity", 0);
+    const WALL_MAX_OPACITY = 60;
+    let wallpaperRequest = 0;
+    let wallpaperLoadingPath = "";
+    state.wallOpacity = Math.min(WALL_MAX_OPACITY, Math.max(0, Math.round(Number(wallpaperValue.Get()) || 0)));
+    state.wallImage = null;
+    state.wallMessage = "";
+    require("./wallpaper").wallpaperSlot(ctx, ui, () => {
+        changed.Version();
+        const image = state.wallImage;
+        const look = currentLook();
+        if (!state.wallOpacity || !image || image.path !== look.bgPath) return null;
+        return {
+            src: image.src,
+            fit: look.bgFit === "fit" ? "contain" : "cover",
+            opacity: state.wallOpacity / 100,
+        };
+    });
+
+    actions.wallOpacity = (value) => {
+        const next = Math.max(0, Math.min(WALL_MAX_OPACITY, Math.round(Number(value) || 0)));
+        if (next === state.wallOpacity) return;
+        state.wallOpacity = next;
+        wallpaperValue.Set(next);
+        if (next <= 0) {
+            wallpaperRequest += 1;
+            state.wallMessage = currentLook().bgPath ? "Wallpaper hidden. Drag the slider to show it." : "Wallpaper off.";
+        } else if (state.wallImage && state.wallImage.path === currentLook().bgPath) {
+            state.wallImage.opacity = next / 100;
+            state.wallMessage = "Image loaded";
+        } else {
+            void actions.previewWall();
+        }
+        changed.Fire();
+    };
+
+    actions.previewWall = async () => {
+        const path = currentLook().bgPath;
+        if (!path || state.wallOpacity <= 0) {
+            if (state.wallImage) state.wallImage = null;
+            state.wallMessage = path ? "Wallpaper hidden. Drag the slider to show it." : "Wallpaper off.";
+            changed.Fire();
+            return;
+        }
+        if (state.wallImage && state.wallImage.path === path) {
+            state.wallImage.opacity = state.wallOpacity / 100;
+            state.wallMessage = "Image loaded";
+            changed.Fire();
+            return;
+        }
+        if (wallpaperLoadingPath === path) {
+            changed.Fire();
+            return;
+        }
+        const id = ++wallpaperRequest;
+        wallpaperLoadingPath = path;
+        state.wallMessage = "Loading image…";
+        changed.Fire();
+        try {
+            await hostLookQueue;
+            if (state.disposed || id !== wallpaperRequest) return;
+            if (currentLook().bgPath !== path) return;
+            const data = await api.wallpaperData();
+            if (state.disposed || id !== wallpaperRequest || currentLook().bgPath !== path) return;
+            if (!data || !data.ok || data.path !== path || !data.dataUrl) {
+                throw new Error(data?.message || "Check the saved path and sidecar.");
+            }
+            state.wallImage = { path, src: data.dataUrl, opacity: state.wallOpacity / 100 };
+            state.wallMessage = "Image loaded";
+        } catch (error) {
+            if (state.disposed || id !== wallpaperRequest) return;
+            // Keep the last good image for this path: a transient sidecar hiccup must not
+            // blank a wallpaper that was already showing. It is retried on the next load.
+            if (!state.wallImage || state.wallImage.path !== path) state.wallImage = null;
+            state.wallMessage = `Preview failed: ${hostLookError(error)}`;
+        } finally {
+            if (wallpaperLoadingPath === path) wallpaperLoadingPath = "";
+        }
+        changed.Fire();
+    };
+
+    actions.saveWallpaper = (raw) => {
+        const bgPath = lookMod.normalizeBgPath(raw);
+        if (raw && (!bgPath || !/\.(png|jpe?g)$/i.test(bgPath))) {
+            const message = "Choose a PNG or JPEG image.";
+            state.wallMessage = message;
+            toast(message, "error");
+            changed.Fire();
+            return;
+        }
+        if (!bgPath) {
+            wallpaperRequest += 1;
+            state.wallImage = null;
+            state.wallOpacity = 0;
+            wallpaperValue.Set(0);
+            state.wallMessage = "Wallpaper cleared.";
+            actions.toggleLook({ bgPath: "" });
+            changed.Fire();
+            return;
+        }
+        const patch = { bgPath };
+        if (currentLook().bgFit !== "fit") patch.bgFit = "fit";
+        actions.toggleLook(patch);
+        if (state.wallOpacity <= 0) {
+            state.wallOpacity = 20;
+            wallpaperValue.Set(20);
+        }
+        void actions.previewWall();
+        changed.Fire();
+    };
+
+    actions.chooseWallpaper = async () => {
+        if (state.disposed || state.wallPicking) return;
+        if (!Workspace || typeof Workspace.PickFileAsync !== "function") {
+            const message = "This OpenCode build has no native file picker. Update OpenCode to choose a wallpaper.";
+            state.wallMessage = message;
+            toast(message, "error");
+            changed.Fire();
+            return;
+        }
+        state.wallPicking = true;
+        state.wallMessage = "Opening image picker…";
+        changed.Fire();
+        let picked = null;
+        try {
+            picked = await Workspace.PickFileAsync({
+                title: "Choose wallpaper image",
+                extensions: ["png", "jpg", "jpeg"],
+            });
+        } catch (error) {
+            if (state.disposed) return;
+            state.wallPicking = false;
+            const message = `Could not open the image picker: ${hostLookError(error)}`;
+            state.wallMessage = message;
+            toast(message, "error");
+            changed.Fire();
+            return;
+        }
+        if (state.disposed) return;
+        state.wallPicking = false;
+        const list = Array.isArray(picked) ? picked : picked ? [picked] : [];
+        const chosen = typeof list[0] === "string" ? list[0].trim() : "";
+        if (!chosen) {
+            state.wallMessage = currentLook().bgPath ? "Image selection cancelled." : "No image selected.";
+            changed.Fire();
+            return;
+        }
+        actions.saveWallpaper(chosen);
     };
 
     actions.loadHostLook = async () => {
@@ -353,6 +703,7 @@ module.exports = plugin.defineWindow((ctx) => {
             changed.Fire();
             return;
         }
+        const initialRead = !state.hostLookLoaded;
         state.hostLookLoaded = true;
         state.hostLookPath = res.path || state.hostLookPath;
         state.hostLookNote = "";
@@ -365,6 +716,15 @@ module.exports = plugin.defineWindow((ctx) => {
             }
         } else {
             queueHostLook(currentLook());
+        }
+        if (
+            lookMod.wallpaperNeedsLoad({
+                bgPath: currentLook().bgPath,
+                wallOpacity: state.wallOpacity,
+                wallImagePath: state.wallImage && state.wallImage.path,
+            })
+        ) {
+            void actions.previewWall();
         }
         changed.Fire();
     };
@@ -418,9 +778,17 @@ module.exports = plugin.defineWindow((ctx) => {
             lookValue.Set(next);
             syncEditorsFromState();
             queueHostLook(next);
-            state.lookNote = "Look imported. Close and reopen OpenCode Rune to apply.";
+            state.wallImage = null;
+            if (!next.bgPath) {
+                state.wallOpacity = 0;
+                wallpaperValue.Set(0);
+                state.wallMessage = "";
+            } else if (state.wallOpacity > 0) {
+                void actions.previewWall();
+            }
+            state.lookNote = "Imported locally. Check host save status.";
             state.lookNoteOk = true;
-            toast("Look imported. Restart OpenCode Rune to apply.");
+            toast("Look imported.");
         } catch (error) {
             state.lookNote = `Import failed: ${String(error && error.message ? error.message : error)}`;
             state.lookNoteOk = false;
@@ -430,6 +798,11 @@ module.exports = plugin.defineWindow((ctx) => {
     };
 
     actions.resetLook = () => {
+        wallpaperRequest += 1;
+        state.wallImage = null;
+        state.wallOpacity = 0;
+        wallpaperValue.Set(0);
+        state.wallMessage = "";
         lookValue.Set({ ...lookMod.DEFAULT_LOOK });
         syncEditorsFromState();
         queueHostLook(lookMod.DEFAULT_LOOK);
@@ -481,6 +854,8 @@ module.exports = plugin.defineWindow((ctx) => {
                 state.agentsHydrated = false;
                 state.providers = null;
                 state.hostLookLoaded = false;
+                state.wallImage = null;
+                wallpaperRequest += 1;
                 state.tokens = null;
                 state.history = [];
                 state.hydrated = false;
@@ -512,6 +887,7 @@ module.exports = plugin.defineWindow((ctx) => {
         if (res && res.ok && (full || state.pollCount % EXTRAS_EVERY === 0)) {
             await Promise.all([
                 actions.loadTokens(),
+                actions.loadUsage(),
                 actions.loadHistory(),
             ]);
         }
@@ -530,9 +906,74 @@ module.exports = plugin.defineWindow((ctx) => {
         const res = await api.tokens().catch(() => null);
         if (state.disposed) return;
         if (res && res.ok) {
+            if (JSON.stringify(state.tokens) === JSON.stringify(res)) return;
             state.tokens = res;
             changed.Fire();
         }
+    };
+
+    // Requests/tokens per day and model come from the local opencode.db through the server
+    // plugin's `usage` RPC. The sidecar /tokens counters stay alongside as all-time context.
+    actions.loadUsage = async (force) => {
+        if (state.disposed || usageLoading) return;
+        const now = Date.now();
+        if (!force && state.usage && now - state.usageFetchedAt < USAGE_REFRESH_MS) return;
+        usageLoading = true;
+        try {
+            const res = await Server.RpcAsync("opencode.infinite", "usage", { days: USAGE_DAYS });
+            if (state.disposed) return;
+            const raw = res && res.ok && res.json && res.json.output ? res.json.output.json : null;
+            let payload = null;
+            if (typeof raw === "string" && raw.length) {
+                try {
+                    payload = JSON.parse(raw);
+                } catch {
+                    payload = null;
+                }
+            }
+            if (payload && payload.ok === true && payload.totals && Array.isArray(payload.daily)) {
+                const before = JSON.stringify([state.usage, state.usageError]);
+                state.usage = payload;
+                state.usageError = "";
+                state.usageFetchedAt = Date.now();
+                if (before !== JSON.stringify([state.usage, state.usageError])) changed.Fire();
+                return;
+            }
+            const why = payload && payload.error
+                ? String(payload.error)
+                : res && res.error
+                  ? String(res.error)
+                  : res && res.status
+                    ? `HTTP ${res.status}`
+                    : "no answer from the server plugin";
+            if (state.usageError !== why) {
+                state.usageError = why;
+                state.usageFetchedAt = Date.now();
+                changed.Fire();
+            }
+        } catch (error) {
+            if (state.disposed) return;
+            const why = hostLookError(error);
+            if (state.usageError !== why) {
+                state.usageError = why;
+                state.usageFetchedAt = Date.now();
+                changed.Fire();
+            }
+        } finally {
+            usageLoading = false;
+        }
+    };
+
+    actions.setUsageMetric = (metric) => {
+        if (metric !== "tokens" && metric !== "requests") return;
+        if (state.usageMetric === metric) return;
+        state.usageMetric = metric;
+        changed.Fire();
+    };
+
+    actions.refreshTokens = () => {
+        void actions.loadTokens();
+        void actions.loadUsage(true);
     };
 
     actions.loadHistory = async () => {
@@ -1092,7 +1533,10 @@ module.exports = plugin.defineWindow((ctx) => {
 
     function version() {
         const th = state.theme ? `${state.theme.id || ""}:${state.theme.scheme || ""}` : "";
-        return `${changed.Version()}:${state.pollCount}:${state.settingsTab}:${state.busy ? 1 : 0}:${th}`;
+        const wall = `${state.wallOpacity}:${state.wallImage ? state.wallImage.path : ""}:${state.wallMessage}:${state.wallPicking ? 1 : 0}`;
+        const upd = state.update || {};
+        const updateKey = `${upd.status || ""}:${upd.available ? 1 : 0}:${upd.version || ""}`;
+        return `${changed.Version()}:${state.pollCount}:${state.settingsTab}:${state.busy ? 1 : 0}:${th}:${wall}:${updateKey}`;
     }
 
     function ink(look) {
@@ -1291,6 +1735,10 @@ module.exports = plugin.defineWindow((ctx) => {
             clearInterval(timer);
             timer = null;
         }
+        if (updateTimer) {
+            clearInterval(updateTimer);
+            updateTimer = null;
+        }
         try {
             if (typeof themeChangedOff === "function") themeChangedOff();
         } catch {
@@ -1371,6 +1819,7 @@ module.exports = plugin.defineWindow((ctx) => {
                         pressScale: 0.97,
                         onPress: () => {
                             void actions.loadTokens();
+                            void actions.loadUsage(true);
                             Dialog.Open("tokens");
                         },
                     },
@@ -1409,6 +1858,45 @@ module.exports = plugin.defineWindow((ctx) => {
                         state,
                     ),
                     ui.col({ key: "inf-settings-dialog-body", w: "full", grow: 1, minH: 0 }, [body]),
+                    { radius: 18 },
+                );
+            }),
+    });
+
+    ctx.AddDialog({
+        id: "update",
+        title: "Plugin update",
+        size: "large",
+        render: (view) =>
+            view.Memo("infinite-update-dialog", version(), () => {
+                let body;
+                try {
+                    body = settings.renderUpdate(view, env);
+                } catch (err) {
+                    const detail = String(err && err.stack ? err.stack : err && err.message ? err.message : err);
+                    body = ui.col({ key: "inf-update-err", w: "full", gap: 8, pad: 16 }, [
+                        ui.text("Update notes render error:", { size: 13, weight: "medium", color: "status-danger" }),
+                        ui.text(detail, { size: 12, mono: true, color: "text-base", selectable: true, wrap: true }),
+                    ]);
+                }
+                const upd = state.update || {};
+                const target = (state.updateNotes && state.updateNotes.version) || upd.version || "";
+                return glass.wrapSurface(
+                    ui,
+                    "inf-update-dialog-wrap",
+                    env.look,
+                    state,
+                    glass.glassHeader(
+                        ui,
+                        "inf-update-header",
+                        target ? "Update to v" + target : "Plugin update",
+                        target
+                            ? "You are on v" + updateMod.VERSION + ". Review what changes in v" + target + " before installing."
+                            : "Review the release changes before installing.",
+                        env.look,
+                        state,
+                    ),
+                    ui.col({ key: "inf-update-dialog-body", w: "full", grow: 1, minH: 0 }, [body]),
                     { radius: 18 },
                 );
             }),
@@ -1487,27 +1975,27 @@ module.exports = plugin.defineWindow((ctx) => {
     ctx.AddDialog({
         id: "tokens",
         title: "Infinite token usage",
-        size: "normal",
+        size: "x-large",
         render: (view) =>
-            view.Memo("infinite-tokens-dialog", `${version()}:${state.tokens ? state.tokens.allTime?.total : "x"}:${state.tokens ? state.tokens.ip : ""}`, () =>
-                glass.wrapSurface(
+            // No view.Memo here: the tooltip children must be rebuilt whenever the host re-renders
+            // this surface for a tooltip dep, or hovered columns never deposit their card.
+            glass.wrapSurface(
+                ui,
+                "inf-tokens-dialog-wrap",
+                env.look,
+                state,
+                glass.glassHeader(
                     ui,
-                    "inf-tokens-dialog-wrap",
+                    "inf-tokens-header",
+                    "Usage",
+                    "API requests and tokens over the last 30 days from local session history.",
                     env.look,
                     state,
-                    glass.glassHeader(
-                        ui,
-                        "inf-tokens-header",
-                        "Token usage",
-                        "All-time tokens and tokens spent on the current exit IP.",
-                        env.look,
-                        state,
-                    ),
-                    ui.col({ key: "inf-tokens-dialog-body", w: "full", pad: 14 }, [
-                        statusView.renderTokens(view, env),
-                    ]),
-                    { radius: 18, fit: "content" },
                 ),
+                ui.col({ key: "inf-tokens-dialog-body", w: "full", grow: 1, minH: 0, scrollY: true, pad: 14 }, [
+                    statusView.renderTokens(view, env),
+                ]),
+                { radius: 18 },
             ),
     });
 
@@ -1531,7 +2019,7 @@ module.exports = plugin.defineWindow((ctx) => {
             return {
                 label,
                 icon: "globe",
-                tone: busy ? "warning" : sum.dot === "status-danger" ? "danger" : "success",
+                tone: sum.dot === "status-danger" ? "danger" : busy || sum.dot === "status-warning" ? "warning" : "success",
                 title: `OpenCode Infinite: ${sum.text}`,
             };
         },
@@ -1772,6 +2260,11 @@ module.exports = plugin.defineWindow((ctx) => {
             });
     }, POLL_MS);
 
+    updateTimer = setInterval(() => {
+        void actions.checkUpdate(true);
+    }, UPDATE_CHECK_MS);
+    void actions.checkUpdate(true);
+
     loadQueue = loadQueue
         .catch(() => null)
         .then(async () => {
@@ -1789,6 +2282,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 themeInfo();
                 await Promise.all([
                     actions.loadTokens(),
+                    actions.loadUsage(true),
                     actions.loadHistory(),
                     actions.agentsLoad(true),
                     actions.providersLoad(),

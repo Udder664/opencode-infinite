@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# Installs the OpenCode Infinite plugin from this folder on Linux:
+# Installs the OpenCode Infinite plugin from this folder on Linux or macOS:
 #
 # OpenCode Infinite - original project by jeko (jeko1107): https://gitlab.com/jekooo/opencode-infinite
-# This Linux plugin fork is maintained by Udder664; the original author is not responsible for
-# changes made in this fork.
+# This plugin fork is maintained by Udder664 with AI assistance (OpenCode coding agents); the
+# original author is not responsible for changes made in this fork.
 #
 #   1. builds the Rust sidecar into plugin/sidecar/bin (uses cargo, skipped with --skip-build),
 #   2. builds the DeepAI native addon (deepai_machine_rs.node) with cargo when building,
-#   3. stages wireproxy, the Psiphon core and the Tor Expert Bundle beside the sidecar;
-#      each helper is downloaded from its official source (latest release when it can be
-#      resolved, otherwise a pinned checksum-verified fallback) and replaced atomically,
+#   3. stages the Psiphon core (Linux x86_64) and the Tor Expert Bundle (with GeoIP data) beside
+#      the sidecar; each helper is downloaded from its official source (latest release when it
+#      can be resolved, otherwise a pinned checksum-verified fallback) and replaced atomically.
+#      WARP is built into the sidecar and needs no external binary.
 #   4. stages the Auto JB presets from ../agents,
 #   5. creates the default infinite.json when it does not exist yet (Mode Auto, WARP -> Psiphon
 #      -> Tor -> Lantern, 20 attempts, rotate until it works, auto-resume goal),
@@ -50,9 +51,24 @@ step() { printf '\033[36m==> %s\033[0m\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
-for cmd in curl tar sha256sum python3; do
+for cmd in curl tar python3; do
   command -v "$cmd" >/dev/null 2>&1 || die "missing required command: $cmd"
 done
+command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 || die 'missing required command: sha256sum or shasum'
+
+os="$(uname -s)"
+case "$os" in
+  Linux|Darwin) ;;
+  *) die "install.sh supports Linux and macOS only (got: $os); use install.ps1 on Windows" ;;
+esac
+
+sha256Of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
 
 # API calls get the optional token so private mirrors and higher rate limits work. Public
 # helper downloads remain token-free.
@@ -201,87 +217,14 @@ installNativeAddon() {
   fi
 }
 
-installWireproxy() {
-  local target="$binDir/wireproxy-linux-$(engineArch)"
-  if [ -x "$target" ] && [ "$updateHelpers" = 0 ]; then
-    step "wireproxy found: $target"
-    return
-  fi
-  if [ "$updateHelpers" = 0 ]; then
-    local found
-    found="$(command -v wireproxy 2>/dev/null || true)"
-    if [ -n "$found" ] && [ -x "$found" ]; then
-      step "Copying wireproxy from $found"
-      mkdir -p "$binDir"
-      replaceFile "$found" "$target"
-      return
-    fi
-  fi
-  local a tmp info version url sum have
-  a="$(arch)"
-  tmp="$(mktemp -d)"
-  trap 'rm -rf "$tmp"' RETURN
-
-  # Prefer the latest official release and its published sha256 digest. If GitHub's API is
-  # unavailable or rate-limited, fall back to the last pinned release/checksum.
-  info=""
-  info="$(githubCurl -m 30 https://api.github.com/repos/windtf/wireproxy/releases/latest 2>/dev/null | python3 -c '
-import json, sys
-name = f"wireproxy_linux_{sys.argv[1]}.tar.gz"
-try:
-    d = json.load(sys.stdin)
-except Exception:
-    raise SystemExit(0)
-for asset in d.get("assets") or []:
-    if asset.get("name") == name:
-        digest = asset.get("digest") or ""
-        if digest.startswith("sha256:"):
-            print(d.get("tag_name") or "", asset.get("browser_download_url") or "", digest.split(":", 1)[1], sep="\t")
-        break
-' "$a" 2>/dev/null || true)"
-  version=""
-  url=""
-  sum=""
-  if [ -n "$info" ]; then
-    IFS=$'\t' read -r version url sum <<<"$info"
-  fi
-  if [ -z "$version" ] || [ -z "$url" ] || [ -z "$sum" ]; then
-    case "$a" in
-      amd64)
-        version='v1.1.3'
-        sum='e88c1d090740373fc606c1bafd81d9a5eadc642cce5667616e20e9d7a444f51c'
-        ;;
-      arm64)
-        version='v1.1.3'
-        sum='370e00bd2167960d1ecd1c3c1439715bbaa94a0a110a2040468670c9af6021b6'
-        ;;
-      *) die "no wireproxy fallback for architecture: $(uname -m)" ;;
-    esac
-    url="https://github.com/windtf/wireproxy/releases/download/${version}/wireproxy_linux_${a}.tar.gz"
-  fi
-
-  step "Downloading wireproxy ${version} (linux-${a}, verified)"
-  if ! curl -fsSL -m 180 -o "$tmp/wireproxy.tar.gz" "$url"; then
-    warn 'could not download wireproxy; WARP will be unavailable until it is installed'
-    return 0
-  fi
-  have="$(sha256sum "$tmp/wireproxy.tar.gz" | awk '{print $1}')"
-  if [ "$have" != "$sum" ]; then
-    warn "wireproxy checksum mismatch ($have); skipping install"
-    return 0
-  fi
-  if ! tar -xzf "$tmp/wireproxy.tar.gz" -C "$tmp" wireproxy; then
-    warn 'could not extract wireproxy; skipping install'
-    return 0
-  fi
-  mkdir -p "$binDir"
-  replaceFile "$tmp/wireproxy" "$target"
-}
-
 installPsiphon() {
   local target="$binDir/psiphon-tunnel-core"
   if [ -x "$target" ] && [ "$updateHelpers" = 0 ]; then
     step "Psiphon core found: $target"
+    return
+  fi
+  if [ "$os" != "Linux" ]; then
+    warn "the official Psiphon helper is Linux/Windows only and is not staged on $os; PSIPHON mode will report it missing. Set OPENCODE_PSIPHON_CORE to use another core binary."
     return
   fi
   if [ "$(arch)" != amd64 ]; then
@@ -358,7 +301,7 @@ PY
       return 0
     fi
   else
-    have="$(sha256sum "$tmp/psiphon-tunnel-core" | awk '{print $1}')"
+    have="$(sha256Of "$tmp/psiphon-tunnel-core")"
     if [ "$have" != "$sum" ]; then
       warn "psiphon-tunnel-core checksum mismatch ($have); skipping install"
       return 0
@@ -374,21 +317,28 @@ installTor() {
     step "Tor found: $target"
     return
   fi
-  if [ "$(arch)" != amd64 ]; then
-    if command -v tor >/dev/null 2>&1 || [ -x /usr/bin/tor ] || [ -x /usr/sbin/tor ]; then
-      step "Tor found: $(command -v tor || echo /usr/bin/tor)"
-    else
-      warn "the official Tor Expert Bundle is x86_64 only; install the tor package or put a compatible binary in $target"
-    fi
-    return
-  fi
+  local arch_raw bundle_arch os_tag
+  arch_raw="$(uname -m)"
+  case "$os-$arch_raw" in
+    Linux-x86_64|Linux-amd64) os_tag=linux; bundle_arch=x86_64 ;;
+    Linux-aarch64|Linux-arm64) os_tag=linux; bundle_arch=aarch64 ;;
+    Darwin-x86_64|Darwin-amd64) os_tag=macos; bundle_arch=x86_64 ;;
+    Darwin-arm64)
+      if command -v tor >/dev/null 2>&1; then
+        step "Tor found: $(command -v tor)"
+      else
+        warn 'no Tor Expert Bundle mapping for macOS arm64; install tor with brew (brew install tor) and re-run'
+      fi
+      return 0
+      ;;
+    *) warn "no Tor Expert Bundle mapping for $os-$arch_raw; skipping Tor staging"; return 0 ;;
+  esac
   local tmp listing version sums file sha url have
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' RETURN
 
   # Tor Project publishes a stable-only directory listing and sha256sums-signed-build.txt.
-  # Resolve the newest stable expert bundle; fall back to the pinned release/checksum when
-  # the listing or checksum file cannot be parsed.
+  # Resolve the newest stable expert bundle; fall back to the pinned Linux x86_64 release.
   version=""
   listing="$(curl -fsSL -m 30 https://dist.torproject.org/torbrowser/ 2>/dev/null || true)"
   if [ -n "$listing" ]; then
@@ -402,25 +352,29 @@ print(vs[-1] if vs else "")
   file=''
   sha=''
   if [ -n "$version" ]; then
-    file="tor-expert-bundle-linux-x86_64-${version}.tar.gz"
+    file="tor-expert-bundle-${os_tag}-${bundle_arch}-${version}.tar.gz"
     sums="$(curl -fsSL -m 30 "https://dist.torproject.org/torbrowser/${version}/sha256sums-signed-build.txt" 2>/dev/null || true)"
     if [ -n "$sums" ]; then
       sha="$(printf '%s\n' "$sums" | awk -v f="$file" '$2 == f { print $1; exit }')"
     fi
   fi
   if [ -z "$version" ] || [ -z "$file" ] || [ -z "$sha" ]; then
+    if [ "$os_tag-$bundle_arch" != "linux-x86_64" ]; then
+      warn "could not resolve the Tor Expert Bundle for $os-$arch_raw; install tor and re-run"
+      return 0
+    fi
     version='16.0.4'
     file='tor-expert-bundle-linux-x86_64-16.0.4.tar.gz'
     sha='a5ac5838df392c793e98170ff86b4de01d85e9ac11a6471e5c8b6b60c83fc6c7'
   fi
   url="https://dist.torproject.org/torbrowser/${version}/${file}"
 
-  step "Downloading Tor Expert Bundle ${version} (linux-x86_64, verified)"
+  step "Downloading Tor Expert Bundle ${version} (${os_tag}-${bundle_arch}, verified)"
   if ! curl -fsSL -m 180 -o "$tmp/tor.tar.gz" "$url"; then
     warn 'could not download Tor Expert Bundle; TOR mode will be unavailable until tor is installed'
     return 0
   fi
-  have="$(sha256sum "$tmp/tor.tar.gz" | awk '{print $1}')"
+  have="$(sha256Of "$tmp/tor.tar.gz")"
   if [ "$have" != "$sha" ]; then
     warn "Tor Expert Bundle checksum mismatch ($have); skipping install"
     return 0
@@ -498,7 +452,6 @@ seedDefaultConfig() {
   "socks": "",
   "burned": [],
   "burnedAt": 0.0,
-  "warpEngine": "auto",
   "autoRoute": true,
   "urnProxy": "",
   "urnClient": "",
@@ -512,7 +465,7 @@ JSON
   chmod 600 "$tmp"
   # Hard-link into place so an existing settings file can never be overwritten here.
   if ln "$tmp" "$target" 2>/dev/null; then
-    step "Seeded default Infinite settings: $target (Auto: WARP -> Psiphon -> Tor -> Lantern)"
+    step "Seeded default Infinite settings: $target (Mode Auto: built-in WARP -> Psiphon -> Tor -> Lantern)"
   else
     step "Keeping existing Infinite settings: $target"
   fi
@@ -628,6 +581,8 @@ PY
     if printf '%s' "$status" | grep -q '"ok":true'; then break; fi
   done
   printf '%s' "$status" | grep -q '"ok":true' || die "sidecar did not answer on $control: $(tail -5 "$tmp/sidecar.log" 2>/dev/null)"
+  printf '%s' "$status" | python3 -c 'import json,sys; d=json.load(sys.stdin); raise SystemExit(0 if d.get("controlProtocol")==2 else 1)' \
+    || die "stale sidecar binary: $control/status does not report controlProtocol 2; rebuild without --skip-build or use the current release"
   local tokens options
   tokens="$(curl -fsS -m 5 -H "Authorization: Bearer $token" "$control/tokens")"
   options="$(curl -fsS -m 5 -H "Authorization: Bearer $token" "$control/options")"
@@ -637,15 +592,14 @@ s = json.loads(os.environ["STATUS"])
 t = json.loads(os.environ["TOKENS"])
 o = json.loads(os.environ["OPTIONS"])
 routes = s.get("routes") or {}
-print("sidecar: mode=%s active=%s ip=%s routes(wireproxy=%s, tor=%s, psiphon=%s) tokens_all=%s auto=%s attempts=%s" % (
-    s.get("mode"), s.get("active"), s.get("ip") or "-", routes.get("wireproxy"), routes.get("tor"),
-    routes.get("psiphon"), (t.get("allTime") or {}).get("total"), o.get("auto"), o.get("attempts")))
+print("sidecar: mode=%s active=%s ip=%s controlProtocol=%s routes(warp=%s, tor=%s, psiphon=%s) tokens_all=%s auto=%s attempts=%s" % (
+    s.get("mode"), s.get("active"), s.get("ip") or "-", s.get("controlProtocol"), routes.get("warp"),
+    routes.get("tor"), routes.get("psiphon"), (t.get("allTime") or {}).get("total"), o.get("auto"), o.get("attempts")))
 PY
 }
 
 installSidecar
 installNativeAddon
-installWireproxy
 installPsiphon
 installTor
 installAgents
@@ -660,7 +614,7 @@ fi
 
 echo
 echo 'OpenCode Infinite - original project by jeko (jeko1107): https://gitlab.com/jekooo/opencode-infinite'
-echo 'This Linux plugin fork is maintained by Udder664; the original author is not responsible for changes in it.'
+echo 'This plugin fork is maintained by Udder664 with AI assistance (OpenCode coding agents); the original author is not responsible for changes in it.'
 echo "Plugin ready: $pluginDir"
 echo 'In OpenCode, run /infinite status or /infinite new-ip inside a chat.'
 echo 'Restart OpenCode if it was already running before this install.'

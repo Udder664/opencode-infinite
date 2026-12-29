@@ -3,16 +3,17 @@
 Installs the OpenCode Infinite plugin from this folder on Windows:
 
 Original project by jeko (jeko1107): https://gitlab.com/jekooo/opencode-infinite
-This plugin fork is maintained by Udder664; the original author is not responsible for
-changes made in this fork.
+This plugin fork is maintained by Udder664 with AI assistance (OpenCode coding agents); the
+original author is not responsible for changes made in this fork.
 
   1. offers to install kitty (win-kitty, the unofficial native Windows 11 port by ecstra,
      GPLv3) for the current user when it is missing and the user accepts (recommended),
   2. builds the Rust sidecar into plugin\sidecar\bin when building from source (uses cargo),
   3. builds the DeepAI native addon when building from source (uses cargo),
-  4. stages wireproxy.exe, psiphon-tunnel-core.exe and the Tor Expert Bundle (tor\tor.exe,
-     pluggable transports and data\geoip) beside the sidecar, downloading each helper from
-     its official source with checksum verification when missing (or with -UpdateHelpers),
+  4. stages psiphon-tunnel-core.exe and the Tor Expert Bundle (tor\tor.exe and data\geoip)
+     beside the sidecar, downloading each helper from its official source with checksum
+     verification when missing (or with -UpdateHelpers). WARP is built into the sidecar; no
+     external wireproxy binary is needed,
   5. stages the Auto JB presets from ..\agents,
   6. creates the default Infinite settings in %APPDATA%\opencode-infinite-plugin\infinite.json
      when no settings file exists (Mode Auto: WARP -> Psiphon -> Tor -> Lantern),
@@ -46,8 +47,6 @@ try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::
 $KittyVersion = 'v0.51.1-win.3'
 $KittyUrl = "https://github.com/ecstra/win-kitty/releases/download/$KittyVersion/kitty-setup.exe"
 $KittySha256 = 'e61f4c3c4bd30d8fa630a61390a87a0eeef8a26ac0587d1965c4e1ac1976be8b'
-$WireproxyFallbackVersion = 'v1.1.3'
-$WireproxyFallbackSha256 = 'bce041ea9fe0f8a3351301dcbe29cdf6a523bb25cf9c62f17ebb5699a8051d0f'
 $PsiphonPath = 'windows/psiphon-tunnel-core-i686.exe'
 $PsiphonFallbackCommit = '5ef8dc79dc7cb19b0db998bbe6c595e856f49439'
 $PsiphonFallbackUrl = "https://raw.githubusercontent.com/Psiphon-Labs/psiphon-tunnel-core-binaries/$PsiphonFallbackCommit/$PsiphonPath"
@@ -287,104 +286,6 @@ function Install-NativeAddon {
     }
 }
 
-function Install-Wireproxy {
-    $target = Join-Path $binDir 'wireproxy.exe'
-    if ((Test-Path -LiteralPath $target) -and -not $UpdateHelpers) {
-        Step "wireproxy found: $target"
-        return
-    }
-    if (-not $UpdateHelpers) {
-        $candidates = @()
-        if ($env:LOCALAPPDATA) {
-            $candidates += (Join-Path $env:LOCALAPPDATA 'Programs\OpenCode Rune\resources\bin\wireproxy.exe')
-            $portable = Join-Path $env:LOCALAPPDATA 'rune-opencode-portable'
-            if (Test-Path -LiteralPath $portable) {
-                foreach ($dir in (Get-ChildItem -LiteralPath $portable -Directory | Sort-Object Name -Descending)) {
-                    $candidates += (Join-Path $dir.FullName 'resources\bin\wireproxy.exe')
-                }
-            }
-        }
-        $cmd = Get-Command wireproxy.exe -ErrorAction SilentlyContinue
-        if ($cmd) { $candidates += $cmd.Source }
-        $found = First-Existing $candidates
-        if ($found) {
-            Step "Staging wireproxy from $found"
-            Copy-Item -LiteralPath $found -Destination $target -Force
-            return
-        }
-    }
-
-    $version = ''
-    $url = ''
-    $want = ''
-    try {
-        $release = Invoke-GitHubApi 'https://api.github.com/repos/windtf/wireproxy/releases/latest'
-        foreach ($asset in @($release.assets)) {
-            if ($asset.name -eq 'wireproxy_windows_amd64.tar.gz' -and ([string]$asset.digest).StartsWith('sha256:')) {
-                $version = [string]$release.tag_name
-                $url = [string]$asset.browser_download_url
-                $want = ([string]$asset.digest).Substring(7).ToLowerInvariant()
-                break
-            }
-        }
-    } catch { }
-    if (-not $version -or -not $url -or -not $want) {
-        $version = $WireproxyFallbackVersion
-        $url = "https://github.com/windtf/wireproxy/releases/download/$version/wireproxy_windows_amd64.tar.gz"
-        $want = $WireproxyFallbackSha256
-    }
-
-    $tmp = Join-Path $env:TEMP ('oc-infinite-wireproxy-' + [guid]::NewGuid().ToString('N'))
-    try {
-        New-Item -ItemType Directory -Force -Path $tmp | Out-Null
-        $archive = Join-Path $tmp 'wireproxy.tar.gz'
-        Step "Downloading wireproxy $version (windows-amd64, verified)"
-        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $archive -TimeoutSec 180
-        $have = Get-Sha256 $archive
-        if ($have -ne $want) {
-            Warn "wireproxy checksum mismatch ($have); WARP will be unavailable until it is installed"
-            return
-        }
-        & $tarExe -xzf $archive -C $tmp wireproxy.exe
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $tmp 'wireproxy.exe'))) {
-            Warn 'could not extract wireproxy.exe; WARP will be unavailable until it is installed'
-            return
-        }
-        Copy-Item -LiteralPath (Join-Path $tmp 'wireproxy.exe') -Destination $target -Force
-        Step "wireproxy ready: $target"
-    } catch {
-        Warn "Could not install wireproxy: $($_.Exception.Message). WARP will be unavailable until it is installed."
-    } finally {
-        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
-    }
-}
-
-function Save-PsiphonCore([string]$Uri, [string]$Path, [string]$Mode, [string]$Blob, [int64]$Size) {
-    Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $Path -TimeoutSec 180
-    if ($Mode -eq 'git-blob') {
-        $bytes = [IO.File]::ReadAllBytes($Path)
-        if ($bytes.Length -ne $Size) { throw "size mismatch: expected $Size, got $($bytes.Length)" }
-        if ($bytes.Length -lt 2 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { throw 'download is not a Windows PE binary' }
-        $header = [Text.Encoding]::ASCII.GetBytes("blob $($bytes.Length)`0")
-        $sha1 = [Security.Cryptography.SHA1]::Create()
-        try {
-            $buffer = New-Object IO.MemoryStream
-            $buffer.Write($header, 0, $header.Length)
-            $buffer.Write($bytes, 0, $bytes.Length)
-            $buffer.Position = 0
-            $hash = $sha1.ComputeHash($buffer)
-        } finally {
-            if ($buffer) { $buffer.Dispose() }
-            $sha1.Dispose()
-        }
-        $got = ([BitConverter]::ToString($hash) -replace '-', '').ToLowerInvariant()
-        if ($got -ne $Blob) { throw "git blob mismatch: expected $Blob, got $got" }
-    } else {
-        $have = Get-Sha256 $Path
-        if ($have -ne $PsiphonFallbackSha256) { throw "checksum mismatch ($have)" }
-    }
-}
-
 function Install-Psiphon {
     $target = Join-Path $binDir 'psiphon-tunnel-core.exe'
     if ((Test-Path -LiteralPath $target) -and -not $UpdateHelpers) {
@@ -604,8 +505,13 @@ function Seed-DefaultConfig {
 
 function Test-OwnPluginPath([string]$Path) {
     if (-not $Path) { return $false }
+    $normalized = ($Path -replace '\\', '/').TrimEnd('/')
+    if ($normalized -imatch '/opencode-infinite-plugin/(plugin|versions/[^/]+/plugin)$') { return $true }
     try {
-        $pkg = Join-Path ($Path -replace '/', '\') 'package.json'
+        # Plugin entries can be npm/git specs like "superpowers@git+https://..."; Join-Path
+        # would read the text before ":" as a drive name and abort, so combine directly and
+        # let Test-Path treat missing paths as absent.
+        $pkg = [IO.Path]::Combine($Path, 'package.json')
         if (-not (Test-Path -LiteralPath $pkg -PathType Leaf)) { return $false }
         $data = [IO.File]::ReadAllText($pkg) | ConvertFrom-Json
         return ($data.name -eq 'opencode-infinite-plugin')
@@ -813,8 +719,8 @@ function Invoke-Smoke {
         if (-not $look.ok) { throw 'sidecar /look did not answer' }
         $saved = Invoke-RestMethod -Method Post -Uri "$control/look" -Headers $auth -ContentType 'application/json' -Body '{"bgOpacity":42}' -TimeoutSec 5
         if (-not $saved.ok -or $saved.look.bgOpacity -ne 42) { throw 'sidecar /look did not persist the test look' }
-        Write-Host ("sidecar: mode={0} active={1} ip={2} controlProtocol={3} routes(wireproxy={4}, tor={5}, psiphon={6}) tokens_all={7} ip_buckets={8} history={9} auto={10} attempts={11} look={12}" -f `
-            $status.mode, $status.active, $status.ip, $status.controlProtocol, $status.routes.wireproxy, $status.routes.tor, $status.routes.psiphon, $tokens.allTime.total, $tokens.ipCount, @($history.history).Count, $options.auto, $options.attempts, $look.path)
+        Write-Host ("sidecar: mode={0} active={1} ip={2} controlProtocol={3} routes(warp={4}, tor={5}, psiphon={6}) tokens_all={7} ip_buckets={8} history={9} auto={10} attempts={11} look={12}" -f `
+            $status.mode, $status.active, $status.ip, $status.controlProtocol, $status.routes.warp, $status.routes.tor, $status.routes.psiphon, $tokens.allTime.total, $tokens.ipCount, @($history.history).Count, $options.auto, $options.attempts, $look.path)
     } finally {
         if ($auth) {
             try { Invoke-RestMethod -Method Post -Uri "$control/stop" -Headers $auth -TimeoutSec 10 | Out-Null } catch { }
@@ -856,7 +762,8 @@ Stop-RunningSidecar
 
 Install-Sidecar
 Install-NativeAddon
-Install-Wireproxy
+# WARP is built into the sidecar; remove a legacy external wireproxy helper if present.
+Remove-Item -LiteralPath (Join-Path $binDir 'wireproxy.exe') -Force -ErrorAction SilentlyContinue
 Install-Psiphon
 Install-Tor
 Install-Agents
@@ -870,7 +777,7 @@ if ($Smoke) { Invoke-Smoke }
 
 Write-Host ''
 Write-Host 'OpenCode Infinite - original project by jeko (jeko1107): https://gitlab.com/jekooo/opencode-infinite'
-Write-Host 'This plugin fork is maintained by Udder664; the original author is not responsible for changes in it.'
+Write-Host 'This plugin fork is maintained by Udder664 with AI assistance (OpenCode coding agents); the original author is not responsible for changes in it.'
 Write-Host 'Windows terminal: kitty (win-kitty), Windows port by ecstra, based on kitty by Kovid Goyal - GPLv3.'
 Write-Host "Plugin ready: $pluginDir" -ForegroundColor Green
 Write-Host 'In OpenCode, run /infinite status or /infinite new-ip inside a chat.'

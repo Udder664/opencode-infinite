@@ -7,9 +7,9 @@
 #   dist/release/THIRD-PARTY-NOTICES.md
 #
 # The archive carries the plugin sources, Auto JB presets, LICENSE, third-party notices, the
-# prebuilt infinite-sidecar and the prebuilt DeepAI native addon. Tor, WARP/wireproxy and
-# Psiphon are intentionally not bundled: plugin/install.sh downloads them from their official
-# sources at install time.
+# prebuilt infinite-sidecar and the prebuilt DeepAI native addon. Tor and Psiphon are
+# intentionally not bundled: plugin/install.sh downloads them from their official sources at
+# install time. WARP is built into the sidecar; no external wireproxy binary is used.
 #
 # Usage:
 #   bash ci/package-plugin-linux.sh [version]
@@ -77,12 +77,10 @@ install -m 644 "$repoRoot/LICENSE" "$stage/LICENSE"
 [ -f "$stage/plugin/install-release.sh" ] || die 'staged archive is missing plugin/install-release.sh'
 [ -f "$stage/plugin/THIRD-PARTY-NOTICES.md" ] || die 'staged archive is missing third-party notices'
 [ -f "$stage/plugin/native/deepai-machine-rs/index.cjs" ] || die 'staged archive is missing the DeepAI addon loader'
-for forbidden in "$stage"/plugin/sidecar/bin/wireproxy-linux-* \
-  "$stage"/plugin/sidecar/bin/psiphon-tunnel-core \
-  "$stage"/plugin/sidecar/bin/tor \
-  "$stage"/plugin/sidecar/bin/data; do
-  [ ! -e "$forbidden" ] || die "archive must not bundle helper binaries: $forbidden"
-done
+binEntries="$(find "$stage/plugin/sidecar/bin" -mindepth 1 -maxdepth 1 -printf '%f\n')"
+if [ "$binEntries" != 'infinite-sidecar' ]; then
+  die "staged plugin/sidecar/bin must contain only infinite-sidecar (helpers are downloaded at install time)"
+fi
 
 mkdir -p "$outDir"
 archive="$outDir/${name}.tar.gz"

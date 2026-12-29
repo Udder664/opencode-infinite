@@ -1,100 +1,93 @@
-# Contributing to OpenCode Infinite
+# Contributing to the OpenCode Infinite plugin
 
-This is a fork: `opencode-app/` vendors the official [OpenCode](https://github.com/anomalyco/opencode)
-and `opencode-app/rune/` vendors [OpenCode (Rune)](https://github.com/anomalyco/opencode-rune), both
-with this project's own changes on top (the `infinite-core` recovery engine, the WARP/Tor/SOCKS5/
-VPN modes, Auto, and the Rune/Electron branding). See [VENDOR.md](VENDOR.md) for where
-each vendored tree came from and how to re-sync it.
+This repository is the OpenCode Infinite plugin: the recovery engine (WARP, Tor, proxies, Auto)
+packaged for a normal OpenCode install — CLI/TUI, server and Desktop. The Rune and Electron
+desktop apps live frozen on the [`desktop`](../../-/tree/desktop) branch and are not developed here.
 
-Two files inside `opencode-app/` are the *upstream* projects' own contributing and release docs
-(`opencode-app/CONTRIBUTING.md`, `opencode-app/rune/docs/releasing.md`). They describe GitHub issues,
-upstream's CI workflows and upstream's release channels — none of that applies here. This file is the
-one to read for this fork.
+## Layout
 
-## Building
+| Path | What it is |
+|---|---|
+| `plugin/src/` | server half (retry hook, events, `/infinite`) and TUI half |
+| `plugin/gui/` | OpenCode Desktop GUI half — CommonJS, described by `plugin.toml` |
+| `plugin/sidecar/` | `infinite-sidecar`: the Rust sidecar, plus the engine vendored in `vendor/infinite-core` and `vendor/infinite-tokens` |
+| `plugin/native/` | DeepAI native addon |
+| `plugin/test/` | bun tests |
+| `plugin/install.ps1`, `plugin/install-release.ps1` | Windows installers (`-Run` starts opencode afterwards) |
+| `plugin/install.sh`, `plugin/install-release.sh` | POSIX installers for Linux/macOS (`--run`, `--smoke`, `--skip-build`) |
+| `agents/` | `AGENTS.md` presets the installer ships |
+| `plugin-update.json`, `.sig` | signed auto-update manifest; fetched by the plugin from `main` |
 
-See [docs/build.md](docs/build.md) for requirements and the exact commands for both desktop versions.
-The short version:
-
-```sh
-cd opencode-app
-bun install
-cd packages/app && bun run build   # both desktops embed this
-```
-
-On Windows, the default Rust toolchain here is `stable-x86_64-pc-windows-gnu`, and it fails to build
-(the `ring` crate needs `gcc`, which isn't installed). This repo pins
-`stable-x86_64-pc-windows-msvc` for `opencode-app/` via a `rustup` directory override, so plain
-`cargo check` / `cargo test` already use the right one — no need to type `cargo
-+stable-x86_64-pc-windows-msvc` here. If a fresh checkout doesn't have that override, set it once:
+## Before opening a merge request
 
 ```sh
-rustup toolchain install stable-x86_64-pc-windows-msvc
-rustup override set stable-x86_64-pc-windows-msvc   # run inside opencode-app/
+cd plugin && bun test                          # plugin half
+cd plugin/sidecar && cargo test --locked      # sidecar
 ```
 
-## Verification
+A full source install (builds the sidecar in release mode and registers the plugin) is:
 
-Before opening a merge request:
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\plugin\install.ps1 -Run
+```
+
+On Linux/macOS the same steps run through the POSIX installers (install layout:
+`${XDG_DATA_HOME:-~/.local/share}/opencode-infinite-plugin`; state in
+`~/.config/opencode-infinite-plugin`):
 
 ```sh
-cd opencode-app
-cargo check -p infinite-core -p opencode-feature-infinite --all-targets
-cargo test -p infinite-core
-cd packages/app && bun run test:unit
-cd packages/desktop && bun run typecheck
+bash plugin/install.sh --run          # or: bash plugin/install.sh --smoke
+cd plugin/sidecar && cargo test --locked && cargo build --release --locked
 ```
 
-`rune/` itself ships with no automated tests, by its own upstream convention (see
-`opencode-app/rune/AGENTS.md`) — verify changes there by building and running the app.
+CI runs `bun test` and `cargo test --locked` on the Linux selfhosted runner, builds the
+Linux release sidecar on tags/web, and keeps a manual, `allow_failure` macOS job ready
+for when a `macos`-tagged runner exists.
 
-## Auto JB bundled presets
+Both checks run in CI on merge requests (`bun test` and `cargo test --locked`).
 
-The `agents/` folder at the repository root holds `.md` files for the **Auto JB** custom
-AGENTS.md-profile feature (see `docs/versions/rune.md` / `docs/versions/electron.md`), shared by
-both desktops. `agents/default.md`, if present, is what "Default" sends; every other `.md` file
-there becomes a read-only bundled preset. Never put real jailbreak-style instructions here — see
-the next section.
+## What a merge request needs
 
-## Commits and merge requests
+- The change and the reason, in the description.
+- A README update when a command, mode, port or behaviour changes.
+- Do not bump the version or touch `plugin-update.json` by hand: the manifest is signed by the
+  release key, and `plugin/scripts/sign-update.mjs` writes both files at release time.
+- Keep lines in `.ps1` files PowerShell 5.1 compatible (`#requires -Version 5.1`).
 
-- Conventional commit messages and MR titles: `type(scope): summary` (`feat`, `fix`, `docs`, `chore`,
-  `refactor`, `test`). Example: `fix(infinite): restore the chosen route when WARP fails`.
-- No AI attribution lines (`Co-Authored-By`, "Generated with", session links) in commits or MR
-  descriptions. Use the git identity already configured for this repo.
-- Base merge requests on `main`. Keep them focused; explain what you tested.
-- Never add anything that removes or weakens a model's safety behavior (jailbreak prompts, "no
-  refusal" instruction sets, and the like). A merge request that did this was rejected outright — see
-  the closed !11 on this project for why.
+## Release
 
-## Releasing (Rune)
+`plugin/scripts/package-release.mjs` does the packaging that used to be manual: it builds
+`opencode-infinite-plugin-<version>.zip` with the same layout as the published releases
+(`agents/` + `plugin/`), refreshes the `SHA256SUMS` line, signs `plugin-update.json(.sig)`
+via `sign-update.mjs`, and — only with `--publish` — uploads the zip to the GitLab package
+registry and creates the `plugin-v<version>` release.
 
-The release line that matters here is the Rune desktop; see
-[docs/releases.md](docs/releases.md) for what the two update manifests are and why some files stay at
-the repository root. The procedure to cut one:
+1. Bump the version in all three places (the signer refuses a mismatch):
+   `plugin/package.json`, `VERSION` in `plugin/gui/update.js`, `version` in `plugin/gui/plugin.toml`.
+2. Make sure the git-ignored binaries are present (`plugin/sidecar/bin/`, the DeepAI `.node` addon):
+   run `plugin/install.ps1` to build/stage them. The script stops with a clear error if one is missing,
+   unless you pass `--allow-missing-binaries`.
+3. Run it (the release key comes from `--key`, `OPENCODE_INFINITE_RELEASE_KEY`, or
+   `~/.config/opencode-infinite/plugin-release-key.pem`; `--no-sign` skips signing on purpose):
 
-1. Decide the next version (`X.Y.Z`). The Rune desktop version and the release tag share it.
-2. Bump it everywhere it's written: `README.md`, `docs/versions/rune.md`, and the `OPENCODE_VERSION`
-   used when building (see `docs/build.md`).
-3. Build the Windows archive and portable exe, and the Linux archive (the Linux build needs to run on
-   Linux):
    ```sh
-   cd opencode-app
-   OPENCODE_CHANNEL=latest OPENCODE_VERSION=X.Y.Z bun script/build-rune.ts --profile release-thin --out dist/rune
+   node plugin/scripts/package-release.mjs            # pack + SHA256SUMS + sign, local files only
+   node plugin/scripts/package-release.mjs --publish  # same, plus registry upload + GitLab release
    ```
-4. Upload the built artifacts (`opencode-rune-win-x64.zip`, `opencode-rune-linux-x64.tar.gz`,
-   `opencode-cli-win-x64.exe`) to the GitLab generic package registry at
-   `opencode-infinite/X.Y.Z/<artifact>`.
-5. Generate the manifests from the staged files — never hand-edit them:
-   ```sh
-   bun script/publish-rune-manifest.ts --version X.Y.Z --dir <staging-dir>
-   ```
-   This writes `latest-rune.yml` and `release/opencode/desktop-rune/latest.json`.
-6. Update `SHA256SUMS` for the new artifacts.
-7. Merge the release branch into `main`, tag `vX.Y.Z` on the merge commit, and create the GitLab
-   release pointing at the uploaded artifacts.
 
-## Issues
+4. Commit `plugin-update.json`, `plugin-update.json.sig` and `SHA256SUMS`, tag `plugin-v<version>`,
+   and push. `--publish` needs `GITLAB_TOKEN` in the environment. `--version x.y.z` overrides
+   `package.json`, `--out-dir <dir>` writes the artifacts outside the repo root, and
+   `--description "..."` sets the release notes.
 
-There's no issue template system here; open an issue describing the problem and, for a bug, how to
-reproduce it.
+## Reporting bugs
+
+Use the issue template. A report without the plugin version, the connection mode (`/infinite status`
+shows it) and the sidecar log is hard to act on:
+
+- state and logs: `%APPDATA%\opencode-infinite-plugin` on Windows, `~/.config/opencode-infinite-plugin` elsewhere
+- the same action without the plugin (or with `/infinite off`) tells us whether the plugin is involved
+
+## License
+
+GPL-3.0-only. By contributing you agree that your contribution is licensed the same way.

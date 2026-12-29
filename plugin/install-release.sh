@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
-# One-command Linux x64 installer for an OpenCode Infinite plugin release.
+# One-command Linux x64 / macOS installer for an OpenCode Infinite plugin release.
 #
 # OpenCode Infinite - original project by jeko (jeko1107): https://gitlab.com/jekooo/opencode-infinite
-# This Linux plugin fork is maintained by Udder664; the original author is not responsible for
-# changes made in this fork.
+# This plugin fork is maintained by Udder664 with AI assistance (OpenCode coding agents); the
+# original author is not responsible for changes made in this fork.
 #
 #   1. resolves the latest plugin-v* GitHub release (or --version, or a local --archive),
-#   2. downloads opencode-infinite-plugin-<version>-linux-x64.tar.gz and verifies its SHA-256,
+#   2. downloads opencode-infinite-plugin-<version>-linux-x64.tar.gz (Linux) or
+#      opencode-infinite-plugin-<version>-macos.tar.gz (macOS) and verifies its SHA-256,
 #   3. installs OpenCode with its official installer when it is not already available,
 #   4. extracts the plugin into ~/.local/share/opencode-infinite-plugin, keeping downloaded
 #      helper binaries across upgrades,
-#   5. runs plugin/install.sh --skip-build, which downloads Tor, WARP/wireproxy and Psiphon
-#      from their official sources when missing, seeds the default Infinite settings and
-#      registers the plugin in ~/.config/opencode/opencode.json.
+#   5. runs plugin/install.sh (--skip-build on Linux; builds with cargo on macOS), which
+#      stages Tor and Psiphon (Linux) from their official sources when missing, seeds the
+#      default Infinite settings and registers the plugin in ~/.config/opencode/opencode.json.
+#      WARP is built into the sidecar; no wireproxy binary is needed.
 #
 # Usage:
 #   bash install-release.sh [--version X.Y.Z] [--dir PATH] [--run] [--smoke] [--skip-register]
@@ -37,10 +39,10 @@ updateHelpers=0
 
 usage() {
   cat <<'EOF'
-One-command Linux x64 installer for an OpenCode Infinite plugin release.
+One-command Linux x64 / macOS installer for an OpenCode Infinite plugin release.
 
 OpenCode Infinite - original project by jeko (jeko1107): https://gitlab.com/jekooo/opencode-infinite
-This Linux plugin fork is maintained by Udder664; the original author is not responsible for changes in this fork.
+This plugin fork is maintained by Udder664 with AI assistance (OpenCode coding agents); the original author is not responsible for changes in this fork.
 
 Usage:
   bash install-release.sh [--version X.Y.Z] [--dir PATH] [--run] [--smoke] [--skip-register]
@@ -89,11 +91,19 @@ step() { printf '\033[36m==> %s\033[0m\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
-[ "$(uname -s)" = "Linux" ] || die "this release installer supports Linux only"
-[ "$(uname -m)" = "x86_64" ] || die "this release supports Linux x86_64 only (detected $(uname -m))"
-for cmd in curl tar sha256sum python3; do
+os="$(uname -s)"
+arch_raw="$(uname -m)"
+case "$os-$arch_raw" in
+  Linux-x86_64|Linux-amd64) platform_tag="linux-x64" ;;
+  Darwin-x86_64|Darwin-amd64|Darwin-arm64) platform_tag="macos" ;;
+  Linux-aarch64|Linux-arm64) die "this release installer supports Linux x86_64 and macOS only (detected $os-$arch_raw)" ;;
+  Darwin) platform_tag="macos" ;;
+  *) die "this release installer supports Linux and macOS only (detected $os-$arch_raw)" ;;
+esac
+for cmd in curl tar python3; do
   command -v "$cmd" >/dev/null 2>&1 || die "missing required command: $cmd"
 done
+command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 || die 'missing required command: sha256sum or shasum'
 
 case "$version" in
   plugin-v*) version="${version#plugin-v}" ;;
@@ -133,7 +143,7 @@ verifySha256() {
   if [ -z "$expected" ]; then
     die "no checksum entry for $name in $checksum"
   fi
-  actual="$(sha256sum "$archive" | awk '{ print $1 }')"
+  if command -v sha256sum >/dev/null 2>&1; then actual="$(sha256sum "$archive" | awk '{ print $1 }')"; else actual="$(shasum -a 256 "$archive" | awk '{ print $1 }')"; fi
   if [ "$actual" != "$expected" ]; then
     die "checksum mismatch for $name: expected $expected, got $actual"
   fi
@@ -165,9 +175,9 @@ else
   if ! apiCurl -m 60 -o "$releases" "https://api.github.com/repos/${repo}/releases?per_page=100"; then
     die "could not query GitHub releases for ${repo}. Check the repository name and network (for a private repository set GITHUB_TOKEN or GH_TOKEN)."
   fi
-  info="$(python3 - "$releases" "$version" <<'PY'
+  info="$(python3 - "$releases" "$version" "$platform_tag" <<'PY'
 import json, sys
-path, wanted = sys.argv[1], sys.argv[2]
+path, wanted, platform_tag = sys.argv[1], sys.argv[2], sys.argv[3]
 try:
     releases = json.load(open(path, encoding="utf-8"))
 except Exception as e:
@@ -194,7 +204,7 @@ if release is None:
     raise SystemExit(0)
 tag = release.get("tag_name") or ""
 ver = tag[len("plugin-v"):]
-archive = f"opencode-infinite-plugin-{ver}-linux-x64.tar.gz"
+archive = f"opencode-infinite-plugin-{ver}-{platform_tag}.tar.gz"
 assets = release.get("assets") or []
 by_name = {a.get("name"): a for a in assets if isinstance(a, dict)}
 tar = by_name.get(archive)
@@ -296,8 +306,9 @@ if ! tar -xzf "$archivePath" -C "$stage" --strip-components=1; then
   die 'could not extract the release archive'
 fi
 [ -f "$stage/plugin/install.sh" ] || die 'release archive is missing plugin/install.sh'
-[ -x "$stage/plugin/sidecar/bin/infinite-sidecar" ] || die 'release archive is missing the prebuilt infinite-sidecar'
-[ -f "$stage/plugin/native/deepai-machine-rs/deepai_machine_rs.node" ] || die 'release archive is missing the prebuilt DeepAI addon'
+if [ "$platform_tag" = "linux-x64" ]; then
+  [ -x "$stage/plugin/sidecar/bin/infinite-sidecar" ] || die 'release archive is missing the prebuilt infinite-sidecar'
+fi
 
 archiveVersion="$(python3 - "$stage/plugin/package.json" <<'PY'
 import json, sys
@@ -319,7 +330,7 @@ newBin="$stage/plugin/sidecar/bin"
 if [ -d "$oldBin" ]; then
   mkdir -p "$newBin"
   shopt -s nullglob
-  for item in "$oldBin"/wireproxy-linux-* "$oldBin/psiphon-tunnel-core" "$oldBin/tor" "$oldBin/data"; do
+  for item in "$oldBin"/psiphon-tunnel-core "$oldBin"/tor "$oldBin"/data; do
     [ -e "$item" ] || continue
     cp -a "$item" "$newBin/"
   done
@@ -339,7 +350,7 @@ stage=""
 rm -rf "$old"
 old=""
 
-installArgs=(--skip-build)
+if [ "$platform_tag" = "linux-x64" ]; then installArgs=(--skip-build); else installArgs=(); fi
 if [ "$smoke" = 1 ]; then installArgs+=(--smoke); fi
 if [ "$skipRegister" = 1 ]; then installArgs+=(--skip-register); fi
 if [ "$updateHelpers" = 1 ]; then installArgs+=(--update-helpers); fi
@@ -350,6 +361,6 @@ bash "$installDir/plugin/install.sh" "${installArgs[@]}"
 
 echo
 echo 'OpenCode Infinite - original project by jeko (jeko1107): https://gitlab.com/jekooo/opencode-infinite'
-echo 'This Linux plugin fork is maintained by Udder664; the original author is not responsible for changes in it.'
+echo 'This plugin fork is maintained by Udder664 with AI assistance (OpenCode coding agents); the original author is not responsible for changes in it.'
 echo "Installation complete: $installDir"
 echo 'Restart OpenCode if it was already running, then run /infinite status in a chat.'

@@ -8,9 +8,9 @@ Builds and packages the Windows x64 plugin release asset:
   dist\release\THIRD-PARTY-NOTICES.md
 
 The archive carries the plugin sources, Auto JB presets, LICENSE, third-party notices, the
-prebuilt infinite-sidecar.exe and the prebuilt DeepAI native addon. Tor, WARP/wireproxy and
-Psiphon are intentionally not bundled: plugin\install.ps1 downloads them from their official
-sources at install time.
+prebuilt infinite-sidecar.exe and the prebuilt DeepAI native addon. Tor and Psiphon are
+intentionally not bundled: plugin\install.ps1 downloads them from their official sources at
+install time. WARP is built into the sidecar; no external wireproxy binary is used.
 
 Usage:
   powershell -NoProfile -ExecutionPolicy Bypass -File ci\package-plugin-windows.ps1 [version]

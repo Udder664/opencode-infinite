@@ -1,131 +1,109 @@
-# OpenCode Infinite
+# OpenCode Infinite plugin
 
-OpenCode Infinite keeps an OpenCode chat working when the free-tier allowance runs out. Instead of showing a visible `continue`, it changes the exit IP, checks the new route on a disposable session, and resumes the same conversation.
+The OpenCode Infinite recovery engine as an installable OpenCode plugin. When a free-tier model
+answers `provider.free-limit`, the plugin changes the exit IP, checks the new route and retries the
+same request inside the running session — in normal OpenCode, for the CLI/TUI, the server and
+OpenCode Desktop. No patched OpenCode fork is needed.
 
-> **Origin:** OpenCode Infinite was originally created by **jeko (jeko1107)** at [gitlab.com/jekooo/opencode-infinite](https://gitlab.com/jekooo/opencode-infinite). This GitHub repository is a modified fork maintained by **Udder664**; the original author is not responsible for changes made in this fork.
+It rotates through the built-in WARP tunnel (boringtun + smoltcp inside the sidecar; no external
+`wireproxy` binary), Tor, Psiphon, Lantern or public proxies, and exposes
+`/infinite` plus subcommands such as `status`, `new-ip`, `mode`, `fix`, `stop`, `auto`, `warp`,
+`tor`, `proxy`, `direct`, `forget`, `settings`, `dashboard`, `export` and `update`.
 
-There are **two desktop versions**. They share the same engine and the same recovery behaviour; they differ in how the window is built.
+## Credits and origin
 
-| | **Rune** (native) | **Electron** (classic) |
-|---|---|---|
-| Shell | Rust, drawn by `rune` | Chromium + Electron |
-| Install | setup with in-app updates (Windows), one portable executable (Linux) | one-click installer (Windows), AppImage (Linux) |
-| Current | **2.67.0** (release v2.67.0) | **2.66.1** (legacy, dropped in 2.67.0) |
-| Package | [OpenCode Infinite (Rune) Setup.exe](https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite/2.67.0/OpenCode-Infinite-Rune-Setup.exe) | [OpenCode Infinite.exe](https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite-desktop/2.66.1/OpenCode-Infinite.exe) |
-| Unpacked | about 500 MB | about 1 GB |
-| Terminal launchers | not shipped with it | [OpenCode Infinite.bat](https://gitlab.com/jekooo/opencode-infinite/-/raw/main/OpenCode%20Infinite.bat?inline=false), [opencode-infinite.sh](https://gitlab.com/jekooo/opencode-infinite/-/raw/main/opencode-infinite.sh?inline=false) |
-| Guide | [docs/versions/rune.md](docs/versions/rune.md) | [docs/versions/electron.md](docs/versions/electron.md) |
+OpenCode Infinite was originally created by **jeko (jeko1107)** —
+[gitlab.com/jekooo/opencode-infinite](https://gitlab.com/jekooo/opencode-infinite). The original
+project, engine and desktop applications are theirs.
 
-Both versions talk to the same CLI sidecar and use the same connection modes, so a fix in the engine lands in both.
+This GitHub repository is a modified plugin fork maintained by **Udder664** and **developed with
+AI assistance** (OpenCode coding agents). Changes made in this fork are not the responsibility of
+the original author.
 
-## Quick start
+Upstream contributors include **Richard-NDC** (Rune desktop integration, shared recovery engine,
+provider fixes and releases) and **S1lent** (Windows terminal launcher). The Windows installer's
+optional terminal is **win-kitty** by **ecstra**
+([github.com/ecstra/win-kitty](https://github.com/ecstra/win-kitty)), an unofficial native
+Windows 11 port of **kitty** by **Kovid Goyal** (GPLv3). See
+[`plugin/THIRD-PARTY-NOTICES.md`](plugin/THIRD-PARTY-NOTICES.md).
 
-| I want… | Use… |
-|---|---|
-| The small, fast desktop app | **Rune**, run [OpenCode Infinite (Rune) Setup.exe](https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite/2.67.0/OpenCode-Infinite-Rune-Setup.exe) |
-| The legacy Electron app (last release: 2.66.1) | **Electron desktop**, run [OpenCode Infinite.exe](https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite-desktop/2.66.1/OpenCode-Infinite.exe) |
-| A single file that runs in a terminal | [OpenCode Infinite.bat](https://gitlab.com/jekooo/opencode-infinite/-/raw/main/OpenCode%20Infinite.bat?inline=false) on Windows or [opencode-infinite.sh](https://gitlab.com/jekooo/opencode-infinite/-/raw/main/opencode-infinite.sh?inline=false) on Linux |
-| To continue a chat after a free-tier limit | either desktop with **Auto** enabled |
-| To use the same recovery engine inside normal OpenCode (CLI/TUI + Desktop) | the [plugin v0.8.0](https://github.com/Udder664/opencode-infinite/releases/tag/plugin-v0.8.0) one-line installer for Windows x64 or Linux x86_64 in [`plugin/README.md`](plugin/README.md) |
+## Install
 
-Verify a download against `SHA256SUMS` before running it.
+Platform support and the full option list live in
+[`plugin/README.md`](plugin/README.md#platform-support): Windows x64 and Linux x64 have prebuilt
+release archives; macOS builds the sidecar from the source archive with Cargo.
 
-The plugin is a standalone package inside this repository: it rotates the exit through the built-in
-WARP tunnel, Tor or public proxies, auto-retries the same request on `provider.free-limit`, and
-exposes `/infinite status | start | stop | new-ip | auto | warp | tor | proxy | direct | forget`,
-with a live status block in the terminal's right sidebar. See
-[`plugin/README.md`](plugin/README.md).
-
-## What's new in 2.67.0
-
-- **Upstream OpenCode `v2.6.2` sync (!134)**: `opencode-app` is unified on upstream OpenCode `v2.6.2` with the native Rune desktop shell (legacy Electron desktop package dropped). The bundled CLI sidecar ships as `opencode v2.6.2` (`latest` channel) to keep standard gateway formatting.
-- **Classical TLS handshake fallback (!133)**: falls back to a classical TLS handshake on filtered networks that drop post-quantum handshakes, fixing connection drops.
-- **Auto prompt toggle and resource path fixes (!134)**: turning off the Auto prompt toggle no longer injects an empty instruction, resource staging paths are aligned, and `sync-opencode.ts` is included for future upstream syncs.
-- **In-app updater feed restored**: the Rune updater now checks `gitlab.com/jekooo/opencode-infinite/-/raw/main/release/opencode/desktop-rune/latest.json` (`channel: latest`, unsigned SHA-256 verification) so future releases update from this fork.
-- **Linux CI script modes**: restored executable bits (`100755`) on repository scripts for the Linux runner.
-
-Full notes: [release v2.67.0](https://gitlab.com/jekooo/opencode-infinite/-/releases/v2.67.0).
-
-## Documentation
-
-- [Repo map](docs/repo-map.md) — every top-level path, and which version it belongs to.
-- [Rune version](docs/versions/rune.md) — install, the bottom bar, settings, troubleshooting.
-- [Electron version](docs/versions/electron.md) — the installer, the terminal launchers, platforms.
-- [Build from source](docs/build.md) — both versions, from one checkout.
-- [Releases and update feeds](docs/releases.md) — why some files live at the repository root.
-
-## Contents of the release
-
-Each app is one file: click its name to download it, then run it. GitLab stores the files with dashes instead of spaces.
-
-| System | File | Version |
-|---|---|---|
-| Windows 10/11 x64 (installer, updates itself) | [**OpenCode Infinite (Rune) Setup.exe**](https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite/2.67.0/OpenCode-Infinite-Rune-Setup.exe) | Rune **2.67.0** |
-| Linux x64 | [**OpenCode Infinite (Rune)**](https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite/2.66.1/OpenCode-Infinite-Rune) | Rune **2.66.1** (previous release) |
-| Windows 10/11 x64 | [**OpenCode Infinite.exe**](https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite-desktop/2.66.1/OpenCode-Infinite.exe) | Electron **2.66.1** (legacy) |
-| Linux x64 | [**OpenCode Infinite.AppImage**](https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite-desktop/2.66.1/OpenCode-Infinite.AppImage) | Electron **2.66.1** (legacy) |
-| Windows (terminal) | [**OpenCode Infinite.bat**](https://gitlab.com/jekooo/opencode-infinite/-/raw/main/OpenCode%20Infinite.bat?inline=false) | launcher |
-| Linux (terminal) | [**opencode-infinite.sh**](https://gitlab.com/jekooo/opencode-infinite/-/raw/main/opencode-infinite.sh?inline=false) | launcher |
-| macOS 13+ Apple Silicon | [`opencode-desktop-mac-arm64.app.tar`](https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite/2.60.31/opencode-desktop-mac-arm64.app.tar) | Electron **2.2.32** (previous release) |
-| macOS 13+ Intel | [`opencode-desktop-mac-x64.app.tar`](https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite/2.60.31/opencode-desktop-mac-x64.app.tar) | Electron **2.2.32** (previous release) |
-
-The Rune setup for Windows installs per user into `%LOCALAPPDATA%\Programs\OpenCode Rune`, with Start menu and desktop shortcuts. Rune for Linux is a portable executable: the first start unpacks the app into `~/.local/share/rune-opencode-portable` and every start after that opens it directly. The Electron installer for Windows installs per user without asking anything and opens the app. The AppImage runs as it is (`chmod +x` first). Both apps update themselves: Rune from `latest-rune.yml`, Electron from `latest.yml` (Windows) and `latest-linux.yml` (Linux).
-
-macOS builds need a Mac to compile, so this release has none; the macOS Electron 2.2.32 above still works. Neither app is code-signed: verify the SHA-256 in `SHA256SUMS` before running it.
-
-## Plugin release (plugin-v0.8.0)
-
-Starting with **plugin v0.7.0** Linux x86_64 shipped through [GitHub Releases](https://github.com/Udder664/opencode-infinite/releases); **plugin v0.8.0** adds **Windows x64** to the same release line. No Rust, Cargo, Node, Git or administrator rights are needed on either platform: the one-line installer installs OpenCode when it is missing (official installer on Linux, official standalone build on Windows), verifies the plugin archive SHA-256, downloads wireproxy, Psiphon and the Tor Expert Bundle from their official sources at install time, seeds the default Infinite configuration only when none exists and keeps existing settings and OpenCode configuration. Helpers are not bundled in the archives.
-
-On Windows the installer also offers to install **kitty** through **win-kitty** (`v0.51.1-win.3`, SHA-256 verified, extracted to `%LOCALAPPDATA%\Programs\kitty`), the unofficial native Windows 11 port by **ecstra** of **kitty** by **Kovid Goyal** (GPLv3, installer unsigned, Windows 11 required, no admin rights, default **Y**). Declining or an unavailable kitty falls back to a console window. It creates `OpenCode Infinite.lnk` in the Start menu and on the Desktop; the shortcut opens OpenCode in kitty and runs `opencode` automatically (or uses `cmd.exe /k opencode` as fallback). OpenCode standalone is installed to `%LOCALAPPDATA%\opencode\bin`, the plugin to `%LOCALAPPDATA%\Programs\opencode-infinite-plugin`, settings live in `%APPDATA%\opencode-infinite-plugin`, and the plugin is registered in `%USERPROFILE%\.config\opencode\opencode.json`.
-
-Windows x64 one-line installer:
+### Windows x64 (no Rust toolchain needed, no administrator rights)
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -Command "iwr https://raw.githubusercontent.com/Udder664/opencode-infinite/main/plugin/install-release.ps1 -UseBasicParsing -OutFile $env:TEMP\opencode-infinite-install.ps1; & $env:TEMP\opencode-infinite-install.ps1 -Run"
 ```
 
-Linux x86_64 one-line installer:
+The installer verifies the plugin archive SHA-256, installs OpenCode standalone when it is
+missing, offers to install **kitty** through **win-kitty** (default **Y**, Windows 11, per user),
+downloads Tor Expert Bundle and Psiphon from their official sources with checksum verification,
+seeds the default Infinite settings only when none exist, registers the plugin in
+`opencode.json` without touching other settings, and creates **`OpenCode Infinite.lnk`** in the
+Start menu and on the Desktop. Helpers and settings are not bundled in the archive and are kept
+across upgrades.
+
+### Linux x64 (no Rust toolchain needed)
 
 ```bash
 curl -fsSL -o /tmp/opencode-infinite-install.sh https://raw.githubusercontent.com/Udder664/opencode-infinite/main/plugin/install-release.sh && bash /tmp/opencode-infinite-install.sh --run
 ```
 
-See [`plugin/README.md`](plugin/README.md#from-a-release-windows-x64-no-rust-toolchain-needed) for Windows options and [`plugin/README.md`](plugin/README.md#from-a-release-linux-x64-no-rust-toolchain-needed) for Linux options (anonymous downloads require the repository or its release assets to be public; set `GITHUB_TOKEN` or `GH_TOKEN` for a private repository). See [`plugin/THIRD-PARTY-NOTICES.md`](plugin/THIRD-PARTY-NOTICES.md) for helper and win-kitty credits and licenses.
+### macOS (builds the sidecar with Cargo)
 
-The upstream [`plugin-v0.6.1`](https://gitlab.com/jekooo/opencode-infinite/-/releases/plugin-v0.6.1) release from jeko's project remains available for reference.
+```bash
+curl -fsSL -o /tmp/opencode-infinite-install.sh https://raw.githubusercontent.com/Udder664/opencode-infinite/main/plugin/install-release.sh && sh /tmp/opencode-infinite-install.sh --run
+```
 
-## Terminal launchers (legacy)
+### From a clone of this repository
 
-From before Rune existed: one file, no installation, the same recovery engine. `OpenCode Infinite.bat` is the Windows launcher, `opencode-infinite.sh` the Linux one; both pull in the normal OpenCode CLI themselves. The last build of each, and the Electron installer from that same release line, still work:
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\plugin\install.ps1 -Run   # Windows
+```
 
-| System | File | Version |
-|---|---|---|
-| Windows | [`OpenCode Infinite.bat`](https://gitlab.com/jekooo/opencode-infinite/-/raw/main/OpenCode%20Infinite.bat?inline=false) | latest, from the repository |
-| Linux | [`opencode-infinite.sh`](https://gitlab.com/jekooo/opencode-infinite/-/raw/main/opencode-infinite.sh?inline=false) | latest, from the repository |
-| Windows 10/11 x64 (previous Electron installer) | [`OpenCode-Infinite-Desktop.exe`](https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite/2.60.31/OpenCode-Infinite-Desktop.exe) | Electron **2.2.32** (previous release) |
+```sh
+cd plugin && bash install.sh --run                                             # Linux
+cd plugin && bash install.sh --run                                             # macOS
+```
 
-See [docs/versions/electron.md](docs/versions/electron.md#terminal-launchers) for the install commands.
+Set `OPENCODE_INFINITE_REPO=owner/repo` for another fork, and `GITHUB_TOKEN` or `GH_TOKEN` when
+the repository or its release assets are private.
+
+## Updates
+
+The plugin checks the signed `plugin-update.json` manifest on this fork's `main` branch against an
+RSA-3072 key compiled into the plugin and verifies each release archive against the per-platform
+SHA-256. Updates are served only from this fork's GitHub Releases (`plugin-v*` tags); the upstream
+GitLab updater is never used. Until a valid signed fork manifest exists, the update UI stays
+hidden. The private signing key is kept offline and is not part of this repository; see
+`plugin/scripts/sign-update.mjs`.
+
+If you are upgrading from an upstream build or from ≤ 0.8.0, update manually once with
+`install-release.ps1`/`install-release.sh`; later versions update in-app.
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `plugin/` | the plugin package: server/TUI/Desktop halves (`src/`, `gui/`), Rust sidecar with the vendored engine (`sidecar/`), installers, tests, scripts |
+| `agents/` | `AGENTS.md` presets the plugin installer ships |
+| `plugin-update.json`, `plugin-update.json.sig` | the signed auto-update manifest the plugin checks from `main` |
+| `ci/`, `.github/workflows/` | fork build/packaging and release workflow for Windows x64 and Linux x64 |
+
+The upstream Rune and Electron desktop apps are frozen on the upstream `desktop` branch (last
+desktop release: v2.67.0); upstream `main` carries the plugin only. This fork keeps its
+pre-integration desktop tree on the `desktop-legacy` branch for reference.
 
 ## Security and privacy
 
-Nothing is collected and nothing is phoned home. The app talks to the model providers you configure and, when a limit is hit, to the tunnel you picked. Credentials stay on disk in the OpenCode profile (`auth.json`, `service.json`) and are never sent anywhere else.
-
-## Credits and origin
-
-OpenCode Infinite was originally created by **jeko (jeko1107)** — [gitlab.com/jekooo/opencode-infinite](https://gitlab.com/jekooo/opencode-infinite). The original project, engine and desktop applications are theirs.
-
-This GitHub repository is a modified fork maintained by **Udder664** (Linux plugin, TUI and release installer work). Changes made in this fork are not the responsibility of the original author.
-
-- **jeko (jeko1107)** — original project author and maintainer.
-- **Richard-NDC** — the Rune desktop integration, the shared recovery engine, provider fixes and releases.
-- **S1lent** — the Windows terminal launcher.
-- **ecstra** — [win-kitty](https://github.com/ecstra/win-kitty), the unofficial native Windows 11 port of kitty (GPLv3) offered as the plugin's Windows terminal.
-- **Kovid Goyal** — [kitty](https://sw.kovidgoyal.net/kitty/), the terminal win-kitty is based on (GPLv3).
-- **Udder664** — Linux plugin fork, Windows plugin release, TUI and release installer.
-
-Built around [OpenCode](https://github.com/anomalyco/opencode); the native shell is built on `rune`.
+Nothing is collected and nothing is phoned home. The plugin talks to the model providers you
+configure and, when a limit is hit, to the tunnel you picked. Credentials stay on disk in the
+OpenCode profile and the OS credential vault is used where available.
 
 ## License
 
-GPL-3.0-only. See [LICENSE](LICENSE).
+GPL-3.0-only, matching the engine it bundles. See [LICENSE](LICENSE).

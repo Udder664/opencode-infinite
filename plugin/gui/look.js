@@ -75,6 +75,14 @@ function normalizeBgPath(raw) {
     return BG_PATH_EXT.test(text) ? text : "";
 }
 
+// Whether the wallpaper overlay still needs its image fetched, given the saved look and what
+// is already loaded. Pure so the retry conditions in init.js (initial load, sidecar restart,
+// theme change) can be tested without the Desktop runtime.
+function wallpaperNeedsLoad({ bgPath, wallOpacity, wallImagePath } = {}) {
+    if (!bgPath || !(wallOpacity > 0)) return false;
+    return wallImagePath !== bgPath;
+}
+
 function normalize(raw) {
     const out = { ...DEFAULT_LOOK };
     if (!raw || typeof raw !== "object") return out;
@@ -86,6 +94,7 @@ function normalize(raw) {
             const n = Number(raw[key]);
             if (Number.isFinite(n)) out[key] = n;
         } else if (key === "bgPath") out[key] = normalizeBgPath(raw[key]);
+        else if (key === "bgFit") out[key] = String(raw[key]) === "fit" ? "fit" : "fill";
         else out[key] = String(raw[key]);
     }
     return out;
@@ -125,4 +134,4 @@ const SWATCHES = [
     ["Charcoal", "#18181b"],
 ];
 
-module.exports = { DEFAULT_LOOK, STORE_KEY, HOST_KEYS, hostPatch, normalize, normalizeBgPath, clamp, step, parseHex, hexOr, SWATCHES };
+module.exports = { DEFAULT_LOOK, STORE_KEY, HOST_KEYS, hostPatch, normalize, normalizeBgPath, wallpaperNeedsLoad, clamp, step, parseHex, hexOr, SWATCHES };

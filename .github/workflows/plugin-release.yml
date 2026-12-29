@@ -39,6 +39,15 @@ jobs:
       - name: Validate shell scripts
         run: bash -n plugin/install.sh plugin/install-release.sh ci/package-plugin-linux.sh
 
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Test plugin (Bun)
+        working-directory: plugin
+        run: bun test
+
       - name: Test engine auto order
         run: cargo test --locked --manifest-path plugin/sidecar/vendor/infinite-core/Cargo.toml auto_
 
@@ -66,6 +75,26 @@ jobs:
           fi
           printf '%s\n' "$entries" | grep -qx "opencode-infinite-plugin-${version}-linux-x64/LICENSE"
           printf '%s\n' "$entries" | grep -qx "opencode-infinite-plugin-${version}-linux-x64/plugin/THIRD-PARTY-NOTICES.md"
+          bin_files="$(printf '%s\n' "$entries" | grep -E "^opencode-infinite-plugin-${version}-linux-x64/plugin/sidecar/bin/[^/]+$" | sed 's|.*/||' | sort -u)"
+          if [ "$bin_files" != "infinite-sidecar" ]; then
+            echo "archive plugin/sidecar/bin must contain only infinite-sidecar (got: $bin_files)" >&2
+            exit 1
+          fi
+
+      - name: Smoke test Linux installer in an isolated HOME
+        env:
+          PLUGIN_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          version="$PLUGIN_VERSION"
+          archive="$(pwd)/dist/release/opencode-infinite-plugin-${version}-linux-x64.tar.gz"
+          smoke="$(mktemp -d)"
+          smoke_home="$smoke/home"
+          mkdir -p "$smoke_home" "$smoke/work"
+          tar -xzf "$archive" -C "$smoke/work"
+          root="$smoke/work/opencode-infinite-plugin-${version}-linux-x64"
+          env HOME="$smoke_home" XDG_DATA_HOME="$smoke_home/.local/share" XDG_CONFIG_HOME="$smoke_home/.config" \
+            bash "$root/plugin/install-release.sh" --archive "$archive" --checksum "$archive.sha256" \
+              --dir "$smoke/install" --skip-opencode --skip-register --smoke
 
       - name: Upload Linux x64 assets
         uses: actions/upload-artifact@v4
@@ -183,7 +212,7 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -Command "iwr https://raw.githubusercontent.com/{repo}/main/plugin/install-release.ps1 -UseBasicParsing -OutFile $env:TEMP\opencode-infinite-install.ps1; & $env:TEMP\opencode-infinite-install.ps1 -Run"
           ```
 
-          The Windows installer verifies the ZIP SHA-256, installs the official standalone OpenCode CLI when it is missing, downloads Tor, wireproxy (WARP) and Psiphon from their official sources with checksum verification, keeps existing Infinite settings and OpenCode configuration, and offers to install kitty (win-kitty, the unofficial native Windows 11 port by ecstra, GPLv3) for the terminal. Start menu and Desktop shortcuts open OpenCode in kitty, or in the console fallback when kitty is not installed. Tor, wireproxy and Psiphon are not bundled in the plugin archive.
+          The Windows installer verifies the ZIP SHA-256, installs the official standalone OpenCode CLI when it is missing, downloads Tor and Psiphon from their official sources with checksum verification (WARP is built into the sidecar), keeps existing Infinite settings and OpenCode configuration, and offers to install kitty (win-kitty, the unofficial native Windows 11 port by ecstra, GPLv3) for the terminal. Start menu and Desktop shortcuts open OpenCode in kitty, or in the console fallback when kitty is not installed. Tor and Psiphon are not bundled in the plugin archive; no external wireproxy binary is used.
 
           Start menu shortcut: open "OpenCode Infinite" after installing.
 
@@ -193,9 +222,9 @@ jobs:
           curl -fsSL -o /tmp/opencode-infinite-install.sh https://raw.githubusercontent.com/{repo}/main/plugin/install-release.sh && bash /tmp/opencode-infinite-install.sh --run
           ```
 
-          The Linux installer verifies the plugin archive SHA-256, installs OpenCode with its official installer when it is missing, and downloads Tor, wireproxy (WARP) and Psiphon from their official sources with checksum verification. Tor, wireproxy and Psiphon are not bundled in the plugin archive. Existing Infinite settings and OpenCode configuration are preserved.
+          The Linux installer verifies the plugin archive SHA-256, installs OpenCode with its official installer when it is missing, and downloads Tor and Psiphon from their official sources with checksum verification (WARP is built into the sidecar). Tor and Psiphon are not bundled in the plugin archive. Existing Infinite settings and OpenCode configuration are preserved.
 
-          Credits: OpenCode Infinite was originally created by jeko (jeko1107): https://gitlab.com/jekooo/opencode-infinite. This plugin fork is maintained by Udder664; the original author is not responsible for changes made in this fork. The Windows installer uses kitty (win-kitty, https://github.com/ecstra/win-kitty), an unofficial native Windows 11 port by ecstra of kitty by Kovid Goyal (GPLv3); the kitty installer is downloaded from its official GitHub release with SHA-256 verification, not bundled.""")
+          Credits: OpenCode Infinite was originally created by jeko (jeko1107): https://gitlab.com/jekooo/opencode-infinite. Upstream contributors include Richard-NDC and S1lent. This plugin fork is maintained by Udder664 and is developed with AI assistance (OpenCode coding agents); the original author is not responsible for changes made in this fork. The Windows installer uses kitty (win-kitty, https://github.com/ecstra/win-kitty), an unofficial native Windows 11 port by ecstra of kitty by Kovid Goyal (GPLv3); the kitty installer is downloaded from its official GitHub release with SHA-256 verification, not bundled.""")
           PY
           gh release create "$RELEASE_TAG" dist/release/* \
             --repo "$GITHUB_REPOSITORY" \

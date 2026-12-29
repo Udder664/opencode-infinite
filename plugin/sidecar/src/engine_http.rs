@@ -2,7 +2,7 @@
 
 use infinite_core::engine as eng;
 use infinite_core::providers;
-use infinite_core::{agents_md, host, vpn_clients, warp_direct};
+use infinite_core::{agents_md, host, vpn_clients};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -529,6 +529,18 @@ fn mode_of(value: Option<String>) -> Result<String, String> {
     }
 }
 
+/// Picks the message `/status` reports: the watch loop's live slot when it has text, otherwise the
+/// engine's latest status note so startup failures ("WARP failed", "Auto: ...") are visible before
+/// any rotation event fires.
+fn status_message(slot: Option<&eng::StatusEvent>, note: &str) -> String {
+    let live = slot.map(|e| e.message.trim()).unwrap_or("");
+    if live.is_empty() {
+        note.trim().to_string()
+    } else {
+        live.to_string()
+    }
+}
+
 async fn status(state: &State) -> Value {
     let options = eng::get_options().unwrap_or_else(|_| json!({}));
     let route = eng::get_mode()
@@ -546,11 +558,9 @@ async fn status(state: &State) -> Value {
         .and_then(|v| v.as_str().map(ToOwned::to_owned))
         .unwrap_or_default();
     let proxy = eng::upstream_url();
-    let warp_direct_ready = warp_direct::available()
-        .ok()
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
     let last = state.last.lock().ok().and_then(|g| g.clone());
+    let message = status_message(last.as_ref(), &eng::status_note());
+    let blocked = eng::auto_blocked();
     let burned = options["burned"].as_u64().unwrap_or(0);
     // NONE has no exit route to rotate, so a recovery flag still winding down from the left mode
     // must not be reported as active.
@@ -568,11 +578,10 @@ async fn status(state: &State) -> Value {
         "rotating": rotating,
         "recovering": recovering,
         "burned": burned,
-        "warp": eng::warp_client_installed(),
-        "warp_direct": warp_direct_ready,
+        "warp": true,
         "tor": eng::get_mode().ok().and_then(|v| v.as_str().map(|s| s == "TOR")).unwrap_or(false),
         "routes": {
-            "wireproxy": warp_direct_ready,
+            "warp": true,
             "tor": eng::tor_installed(),
             "psiphon": eng::psiphon_installed(),
             "lantern": eng::lantern_installed(),
@@ -582,7 +591,8 @@ async fn status(state: &State) -> Value {
         "gate": "http://127.0.0.1:18120",
         "control": "http://127.0.0.1:18130",
         "options": options,
-        "message": last.as_ref().map(|e| e.message.clone()).unwrap_or_default(),
+        "message": message,
+        "blocked": blocked,
         "attempt": if busy { last.as_ref().and_then(|e| e.attempt) } else { None },
         "budget": if busy { last.as_ref().and_then(|e| e.budget) } else { None },
         "forever": last.as_ref().map(|e| e.forever).unwrap_or(false),
@@ -799,6 +809,7 @@ pub async fn dispatch(
             };
             eng::clear_stop();
             if mode == "AUTO" {
+                eng::cancel_rotation();
                 if let Err(e) = eng::set_auto_route(true) {
                     return err(e);
                 }
@@ -918,7 +929,24 @@ pub async fn dispatch(
         }
         ("POST", "/auto-connect") => {
             eng::clear_stop();
-            match eng::auto_connect().await {
+            eng::cancel_rotation();
+            // Auto already running on a route used to answer from `switch_mode` Noop: same route,
+            // same exit, no new IP. "Fix connection" in Auto has to rotate and verify a fresh exit
+            // instead of reporting the limited address as ready.
+            let auto_route = eng::get_options()
+                .ok()
+                .and_then(|o| o["autoRoute"].as_bool())
+                == Some(true);
+            let mode = eng::get_mode()
+                .ok()
+                .and_then(|m| m.as_str().map(ToOwned::to_owned))
+                .unwrap_or_default();
+            let res = if auto_route && !mode.is_empty() && mode != "NONE" {
+                eng::new_ip().await
+            } else {
+                eng::auto_connect().await
+            };
+            match res {
                 Ok(v) => {
                     record_result("AUTO", &v);
                     ok(clean(v))
@@ -1154,5 +1182,21 @@ mod tests {
         eng::clear_stop();
         host::set_host_paths(host::HostPaths::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_message_falls_back_to_the_engine_note_when_the_slot_is_empty() {
+        let empty = eng::StatusEvent::default();
+        assert_eq!(status_message(None, "Auto: checking WARP…"), "Auto: checking WARP…");
+        assert_eq!(
+            status_message(Some(&empty), "connecting WARP…"),
+            "connecting WARP…"
+        );
+        let live = eng::StatusEvent {
+            message: "Testing 1/15…".into(),
+            ..Default::default()
+        };
+        assert_eq!(status_message(Some(&live), "older note"), "Testing 1/15…");
+        assert_eq!(status_message(None, "  "), "");
     }
 }
