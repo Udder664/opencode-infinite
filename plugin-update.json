@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "version": "0.8.0",
-  "archive": "opencode-infinite-plugin-0.8.0.zip",
-  "sha256": "ba50bfa906d4798519fdbb0abf0fedf633be85adaf515f9782d3e5a49825f730",
-  "size": 35867142
+  "version": "0.9.0",
+  "archive": "opencode-infinite-plugin-0.9.0.zip",
+  "sha256": "151d069e37438a2e59833e2500c294b2f9ee554984ea48c6824f923ee4489796",
+  "size": 19470565
 }
