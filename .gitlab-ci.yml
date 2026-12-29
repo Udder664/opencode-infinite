@@ -70,7 +70,7 @@ stages:
       test -s "$zip"
       test -s "$CI_PROJECT_DIR/dist/SHA256SUMS"
       grep -q "opencode-infinite-plugin-$version.zip" "$CI_PROJECT_DIR/dist/SHA256SUMS"
-      node - "$zip" <<'JS'
+      cat > /tmp/check-zip.js <<'JS'
       const fs = require("fs");
       const buf = fs.readFileSync(process.argv[2]);
       let eocd = -1;
@@ -99,6 +99,7 @@ stages:
       }
       console.log(`release zip layout ok (${names.size} entries)`);
       JS
+      bun /tmp/check-zip.js "$zip"
   artifacts:
     expire_in: 1 day
     paths:
