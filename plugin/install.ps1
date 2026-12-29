@@ -337,6 +337,12 @@ function Invoke-Smoke {
             $detail = if ($proc.HasExited) { " (sidecar exited with code $($proc.ExitCode))" } else { '' }
             throw "sidecar did not answer on $control$detail"
         }
+        # Anti-stale-binary guard: a legacy sidecar answers /status without this marker, and a
+        # rebuild that silently kept an old target/ artifact would pass every check below while
+        # the plugin refuses to talk to it at runtime. Fail here, where the fix is obvious.
+        if ($status.controlProtocol -ne 2) {
+            throw "stale sidecar binary: $control/status reports controlProtocol=$($status.controlProtocol) (expected 2). Rebuild without -SkipBuild, or replace plugin\sidecar\bin\infinite-sidecar.exe with the current release build."
+        }
         $tokens = Invoke-RestMethod -Uri "$control/tokens" -Headers $auth -TimeoutSec 5
         $history = Invoke-RestMethod -Uri "$control/history" -Headers $auth -TimeoutSec 5
         $options = Invoke-RestMethod -Uri "$control/options" -Headers $auth -TimeoutSec 5

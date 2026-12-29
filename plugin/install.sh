@@ -343,6 +343,17 @@ invoke_smoke() {
         cat "$smoke_dir/sidecar.log" >&2 || true
         exit 1
     fi
+    # Anti-stale-binary guard (mirrors install.ps1): a legacy sidecar answers /status without
+    # this marker, and a rebuild that silently kept an old target/ artifact would pass while
+    # the plugin refuses to talk to it at runtime. Fail here, where the fix is obvious.
+    case "$status" in
+        *'"controlProtocol":2'*|*'"controlProtocol": 2'*) ;;
+        *)
+            echo "error: stale sidecar binary: $control/status does not report controlProtocol 2." >&2
+            echo "Rebuild without --skip-build, or replace $bin_dir/infinite-sidecar with the current release build." >&2
+            exit 1
+            ;;
+    esac
     step "Smoke test OK: $status"
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
