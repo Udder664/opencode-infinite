@@ -10,6 +10,7 @@ workflow:
 stages:
   - test
   - build
+  - package
 
 .plugin-test-rules: &plugin-test-rules
   rules:
@@ -48,6 +49,50 @@ stages:
   script:
     - cd plugin/sidecar
     - cargo test --locked
+
+# Release packaging dry run: proves package-release.mjs still builds the zip with the expected
+# layout on every MR/tag, without signing (--no-sign; the release key is offline and never in CI)
+# and without publishing (no --publish, no GITLAB_TOKEN use). Binaries are git-ignored build
+# artifacts, so --allow-missing-binaries packs anyway; the layout check below is the real gate.
+"release package dry-run":
+  stage: package
+  image: oven/bun:1.4.4
+  tags:
+    - selfhosted
+  <<: *plugin-test-rules
+  script:
+    - mkdir -p "$CI_PROJECT_DIR/dist"
+    - node plugin/scripts/package-release.mjs --no-sign --allow-missing-binaries --out-dir "$CI_PROJECT_DIR/dist"
+    - |
+      set -eu
+      version=$(node -p "require('./plugin/package.json').version")
+      zip="$CI_PROJECT_DIR/dist/opencode-infinite-plugin-$version.zip"
+      test -s "$zip"
+      test -s "$CI_PROJECT_DIR/dist/SHA256SUMS"
+      grep -q "opencode-infinite-plugin-$version.zip" "$CI_PROJECT_DIR/dist/SHA256SUMS"
+      python3 - "$zip" <<'PY'
+      import sys, zipfile
+      names = set(zipfile.ZipFile(sys.argv[1]).namelist())
+      required = {
+          "plugin/install.ps1",
+          "plugin/install.sh",
+          "plugin/package.json",
+          "plugin/src/update.ts",
+          "plugin/gui/update.js",
+          "agents/example.md",
+      }
+      missing = sorted(required - names)
+      leaked = sorted(n for n in names if "/target/" in n or "node_modules/" in n)
+      if missing or leaked:
+          print(f"release zip layout broken: missing={missing} leaked={leaked}")
+          raise SystemExit(1)
+      print(f"release zip layout ok ({len(names)} entries)")
+      PY
+  artifacts:
+    expire_in: 1 day
+    paths:
+      - dist/opencode-infinite-plugin-*.zip
+      - dist/SHA256SUMS
 
 # Linux release sidecar: the artifact install.sh expects when a release zip is
 # installed on Linux/macOS without a local Rust toolchain. Only on tags/web so
