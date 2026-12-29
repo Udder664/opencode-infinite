@@ -1296,6 +1296,7 @@ pub(super) async fn hunt_ip_impl(
     if get_mode()?.as_str().unwrap_or("NONE") == "NONE" && load_saved().auto_route {
         return super::auto_connect().await;
     }
+    let mut repeats: i64 = 0;
     loop {
         if super::rotation_cancelled(cancel_at) {
             return Ok(serde_json::json!({ "ok": false, "stopped": true, "message": "Stopped." }));
@@ -1332,7 +1333,14 @@ pub(super) async fn hunt_ip_impl(
         if !load_saved().rotate_forever || super::rotation_cancelled(cancel_at) {
             return Ok(net);
         }
-        if cancellable_sleep(Duration::from_secs(2), Some(cancel_at)).await {
+        // The outer hunt repeats the whole chain in forever mode; use the same capped
+        // exponential backoff as hunt_chain/rotate_until_answer instead of a fixed 2s cadence.
+        // A result explicitly marked limited is a real limit; anything else is untestable/failed
+        // and starts one step slower.
+        let limited = net["limited"].as_bool() == Some(true);
+        super::forever_pause_for_try(repeats, limited, cancel_at).await;
+        repeats += 1;
+        if super::rotation_cancelled(cancel_at) {
             return Ok(serde_json::json!({ "ok": false, "stopped": true, "message": "Stopped." }));
         }
     }
