@@ -70,24 +70,36 @@ stages:
       test -s "$zip"
       test -s "$CI_PROJECT_DIR/dist/SHA256SUMS"
       grep -q "opencode-infinite-plugin-$version.zip" "$CI_PROJECT_DIR/dist/SHA256SUMS"
-      python3 - "$zip" <<'PY'
-      import sys, zipfile
-      names = set(zipfile.ZipFile(sys.argv[1]).namelist())
-      required = {
-          "plugin/install.ps1",
-          "plugin/install.sh",
-          "plugin/package.json",
-          "plugin/src/update.ts",
-          "plugin/gui/update.js",
-          "agents/example.md",
+      cat > /tmp/check-zip.js <<'JS'
+      const fs = require("fs");
+      const buf = fs.readFileSync(process.argv[2]);
+      let eocd = -1;
+      for (let i = buf.length - 22; i >= 0; i--) { if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; } }
+      const count = buf.readUInt16LE(eocd + 10);
+      let off = buf.readUInt32LE(eocd + 16);
+      const names = new Set();
+      for (let i = 0; i < count; i++) {
+        const nl = buf.readUInt16LE(off + 28), xl = buf.readUInt16LE(off + 30), cl = buf.readUInt16LE(off + 32);
+        names.add(buf.toString("utf8", off + 46, off + 46 + nl));
+        off += 46 + nl + xl + cl;
       }
-      missing = sorted(required - names)
-      leaked = sorted(n for n in names if "/target/" in n or "node_modules/" in n)
-      if missing or leaked:
-          print(f"release zip layout broken: missing={missing} leaked={leaked}")
-          raise SystemExit(1)
-      print(f"release zip layout ok ({len(names)} entries)")
-      PY
+      const required = [
+        "plugin/install.ps1",
+        "plugin/install.sh",
+        "plugin/package.json",
+        "plugin/src/update.ts",
+        "plugin/gui/update.js",
+        "agents/example.md",
+      ];
+      const missing = required.filter((r) => !names.has(r));
+      const leaked = [...names].filter((n) => n.includes("/target/") || n.includes("node_modules/"));
+      if (missing.length || leaked.length) {
+        console.error(`release zip layout broken: missing=${missing} leaked=${leaked}`);
+        process.exit(1);
+      }
+      console.log(`release zip layout ok (${names.size} entries)`);
+      JS
+      bun /tmp/check-zip.js "$zip"
   artifacts:
     expire_in: 1 day
     paths:
@@ -120,7 +132,7 @@ stages:
     - cd plugin/sidecar
     - cargo build --release --locked
     - mkdir -p bin
-    - cp target/release/infinite-sidecar bin/infinite-sidecar
+    - cp "$CARGO_TARGET_DIR/release/infinite-sidecar" bin/infinite-sidecar
     - chmod +x bin/infinite-sidecar
   artifacts:
     expire_in: 1 week
