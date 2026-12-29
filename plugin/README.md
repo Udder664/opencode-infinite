@@ -122,6 +122,12 @@ stage in `versions\<version>` → `install.ps1 -SkipBuild`). Verification lives 
 (node:crypto, same embedded RSA-3072 key and URLs as `gui/update.js`; keep the two in sync).
 Restart OpenCode after installing, exactly as with Desktop.
 
+> **Upgrading from ≤ 0.8.0 after a signing-key rotation:** those builds verify manifests against the
+> previous key, so the in-app updater will never offer a manifest signed with the new key (it just
+> stays silent — "up to date" — which is the safe failure). Update manually **once** with
+> `install-release.ps1` (Windows) or `install-release.sh` (Linux/macOS); from that release on, signed
+> in-app updates work again.
+
 ### From a clone of this repository (builds the sidecar with Cargo)
 
 ```powershell
