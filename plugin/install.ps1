@@ -191,8 +191,9 @@ function Test-InfinitePluginPath([string]$Path) {
     if (-not $Path) { return $false }
     $normalized = ($Path -replace '\\', '/').TrimEnd('/')
     if ($normalized -imatch '/opencode-infinite-plugin/(plugin|versions/[^/]+/plugin)$') { return $true }
-    $dir = $Path -replace '/', '\'
-    $toml = Join-Path $dir 'gui\plugin.toml'
+    # Plugin entries can be npm/git specs like "superpowers@git+https://..."; Join-Path would read
+    # the text before ":" as a drive name, so combine directly and let Test-Path treat it as missing.
+    $toml = [IO.Path]::Combine($Path, 'gui', 'plugin.toml')
     if (-not (Test-Path -LiteralPath $toml -PathType Leaf)) { return $false }
     try {
         $text = [IO.File]::ReadAllText($toml)

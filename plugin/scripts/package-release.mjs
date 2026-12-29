@@ -125,7 +125,7 @@ async function gitlab(method, path, body) {
     if (!token) throw new Error("GITLAB_TOKEN is not set (needed for --publish)");
     const res = await fetch(`${API}/projects/${PROJECT_ID}${path}`, {
         method,
-        headers: { "PRIVATE-TOKEN": token },
+        headers: { "PRIVATE-TOKEN": token, ...(typeof body === "string" ? { "Content-Type": "application/json" } : {}) },
         body,
     });
     if (!res.ok) throw new Error(`GitLab ${method} ${path} failed: ${res.status} ${await res.text()}`);
