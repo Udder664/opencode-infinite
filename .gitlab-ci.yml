@@ -120,7 +120,7 @@ stages:
     - cd plugin/sidecar
     - cargo build --release --locked
     - mkdir -p bin
-    - cp target/release/infinite-sidecar bin/infinite-sidecar
+    - cp "$CARGO_TARGET_DIR/release/infinite-sidecar" bin/infinite-sidecar
     - chmod +x bin/infinite-sidecar
   artifacts:
     expire_in: 1 week
