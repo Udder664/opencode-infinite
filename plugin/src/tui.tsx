@@ -171,45 +171,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
-function msLabel(value: unknown): string {
-  const n = Number(value)
-  if (!Number.isFinite(n) || n < 0) return "?"
-  if (n < 1000) return `${Math.round(n)}ms`
-  if (n < 60_000) return `${(n / 1000).toFixed(1)}s`
-  return `${(n / 60_000).toFixed(1)}m`
-}
-
-function tokensText(t: Record<string, unknown>): string {
-  const allTime = isRecord(t.allTime) ? t.allTime : {}
-  const ipTokens = isRecord(t.ipTokens) ? t.ipTokens : {}
-  const lines = [
-    `tokens total=${String(allTime.total ?? 0)} input=${String(allTime.input ?? 0)} output=${String(allTime.output ?? 0)} reasoning=${String(allTime.reasoning ?? 0)}`,
-    `ip=${String(t.ip ?? "")} ipTotal=${String(ipTokens.total ?? 0)} ipChanges=${String(t.ipCount ?? 0)}`,
-    `openLimitEvents=${String(t.openLimitEvents ?? 0)} latestRecovery=${msLabel(t.latestRecoveryMs)} avgRecovery=${msLabel(t.avgRecoveryMs)}`,
-  ]
-  const perExit = Array.isArray(t.perExit) ? t.perExit : []
-  if (perExit.length) {
-    const rows = perExit.slice(0, 8).map((raw) => {
-      const e = isRecord(raw) ? raw : {}
-      const rate = Number(e.successRate)
-      return `  ${String(e.ip ?? "?")} ok=${String(e.ok ?? 0)}/${String(e.total ?? 0)} rate=${Number.isFinite(rate) ? `${Math.round(rate * 100)}%` : "?"}`
-    })
-    lines.push("perExit:", ...rows)
-  }
-  const events = Array.isArray(t.limitEvents) ? t.limitEvents : []
-  if (events.length) {
-    const rows = events.slice(-5).reverse().map((raw) => {
-      const e = isRecord(raw) ? raw : {}
-      const state = e.recoveredAt
-        ? `recovered in ${msLabel(e.recoveryMs)}${e.reason ? ` (${String(e.reason)})` : ""}`
-        : "open"
-      return `  ${String(e.kind ?? "limit")} ${new Date(Number(e.at) || 0).toISOString()} ${state}`
-    })
-    lines.push("recentLimitEvents:", ...rows)
-  }
-  return lines.join("\n")
-}
-
 async function request<T>(route: string, init?: RequestInit, timeoutMs = 1500): Promise<T | null> {
   try {
     let auth: Record<string, string>
@@ -2116,7 +2077,7 @@ export default Plugin.define({
           case "token":
           case "dashboard": {
             const route = arg === "dashboard" ? "/dashboard" : "/tokens"
-            const res = await request<Record<string, unknown>>(route, undefined, 15_000)
+            const res = await request<TokensPayload & { message?: string }>(route, undefined, 15_000)
             if (!res || res.ok === false) {
               const message = res && typeof res.message === "string" ? res.message : "Token stats unavailable."
               await context.ui.dialog.alert({ title: "Infinite tokens", message })

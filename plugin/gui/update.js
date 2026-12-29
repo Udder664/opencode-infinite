@@ -7,7 +7,7 @@
 // signed manifest and only then runs the installer from inside that verified archive.
 // CommonJS: required by gui/init.js and gui/settings.js.
 
-const VERSION = "0.9.2";
+const VERSION = "0.9.3";
 const FORK_REPO = "Udder664/opencode-infinite";
 const MANIFEST_URL = "https://raw.githubusercontent.com/" + FORK_REPO + "/main/plugin-update.json";
 const SIGNATURE_URL = "https://raw.githubusercontent.com/" + FORK_REPO + "/main/plugin-update.json.sig";
