@@ -59,7 +59,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "iwr https://gitlab.com/j
 ```
 
 Or download `opencode-infinite-plugin-<version>.zip` from the
-[plugin v0.8.0 release](https://gitlab.com/jekooo/opencode-infinite/-/releases/plugin-v0.8.0),
+[plugin v1.0.0 release](https://gitlab.com/jekooo/opencode-infinite/-/releases/plugin-v1.0.0),
 extract it and run:
 
 ```powershell
@@ -179,8 +179,8 @@ The Infinite settings open in their own modal dialog (`Settings` button, compose
 commands, `/infinite-settings`), not in OpenCode's Settings page. All fork tabs live there:
 
 - **Basic**: Advanced mode (show every connection mode), Auto-rotate, Exit country, Reinforced
-  WARP, Auto-rotate attempts 15-50, Rotate until it works, Goal auto-resume, Recent connection
-  changes, Restore defaults, Status detail, Voice dictation.
+  WARP, Auto-rotate attempts 15-50, Rotate until it works, Goal auto-resume, Rewrite session IDs,
+  Recent connection changes, Restore defaults, Status detail, Voice dictation.
 - **Advanced**: Reinforced WARP, Fail closed, chain proxies via WARP, proxy list, Change-IP URL,
   SOCKS5 servers, forget used exits, VPN locations.
 - **Personalization**: look settings persisted through the plugin Store (colors, fonts, zoom,

@@ -759,6 +759,7 @@ pub async fn dispatch(
                 obj.insert("auto".into(), Value::Bool(true));
                 obj.insert("rotateForever".into(), Value::Bool(false));
                 obj.insert("autoResumeGoal".into(), Value::Bool(false));
+                obj.insert("sessionIdentityRewrite".into(), Value::Bool(true));
                 obj.insert("country".into(), Value::String(String::new()));
                 obj.insert("custom".into(), Value::String(String::new()));
             }

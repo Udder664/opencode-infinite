@@ -57,6 +57,7 @@ export type EngineOptions = {
   chainProxiesViaWarp: boolean
   rotateForever: boolean
   autoResumeGoal: boolean
+  sessionIdentityRewrite?: boolean
 }
 
 export type Status = {

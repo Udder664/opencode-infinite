@@ -373,9 +373,9 @@ async function bumpGeneration(storage: StorageLike, cache: Map<string, number>, 
 }
 
 /**
- * Rewrites the metered provider's grouping headers in place. The nonce, egress epoch, and per-session
- * generation determine the `ses_` hash so ids stay consistent within an egress epoch and rotate
- * cleanly when the exit IP changes or a limit response occurs.
+ * Rewrites the metered provider's grouping headers in place. The nonce and egress epoch determine
+ * the `ses_` hash so ids stay consistent on the same exit IP and rotate only when the exit IP
+ * changes.
  */
 export function rewrite(
   headers: Record<string, string>,
@@ -391,20 +391,24 @@ export function rewrite(
 }
 
 /** Installs the egress identity hooks on the running plugin context. */
-export async function setupEgressIdentity(ctx: Pick<Plugin.Context, "storage" | "session">): Promise<void> {
+export async function setupEgressIdentity(
+  ctx: Pick<Plugin.Context, "storage" | "session">,
+  options?: { isEnabled?: () => boolean },
+): Promise<void> {
   const storage = ctx.storage as unknown as StorageLike
   const nonce = await nonceOf(storage)
   const generations = new Map<string, number>()
   const affinityBySession = new Map<string, string>()
   const issuedHashes = new Set<string>()
   const issuedCacheKeys = new Set<string>()
+  const identityEnabled = () => (options?.isEnabled ? options.isEnabled() : true)
   // Minted ids carry the same shape as raw ones, so `issuedHashes` (fast, per instance) plus a
   // storage mark (persistent across restarts) tell the safety nets apart from ids upstream minted.
   const minted = (id: string) => isMinted(storage, issuedHashes, issuedCacheKeys, id)
   const mintFor = (raw: string, epoch: string, gen: number) => mint(storage, issuedHashes, nonce, raw, epoch, gen)
 
   await ctx.session.hook("model.request", async (event) => {
-    if (!appliesTo(event)) return
+    if (!identityEnabled() || !appliesTo(event)) return
     const rawAffinity = event.headers["x-session-affinity"] ?? event.headers["x-opencode-session-id"]
     if (rawAffinity) rememberAffinity(affinityBySession, event.sessionID, rawAffinity)
     const ipEpoch = readIpEpoch()
@@ -440,7 +444,7 @@ export async function setupEgressIdentity(ctx: Pick<Plugin.Context, "storage" | 
   })
 
   await ctx.session.hook("http.request", async (event) => {
-    if (!appliesTo(event)) return
+    if (!identityEnabled() || !appliesTo(event)) return
     const ipEpoch = readIpEpoch()
     const nextHeaders = new Headers(event.request.headers)
     let changed = false
@@ -555,7 +559,7 @@ export async function setupEgressIdentity(ctx: Pick<Plugin.Context, "storage" | 
   })
 
   await ctx.session.hook("experimental.ws.handshake", async (evt) => {
-    if (!appliesTo(evt)) return
+    if (!identityEnabled() || !appliesTo(evt)) return
     const ipEpoch = readIpEpoch()
     // The WebSocket path bypasses http.request entirely: the handshake headers would ride
     // raw ids out the same door the HTTP hooks close. Same rules, same salt.
@@ -567,15 +571,9 @@ export async function setupEgressIdentity(ctx: Pick<Plugin.Context, "storage" | 
     }
   })
 
-  await ctx.session.hook("http.response", async (event) => {
-    if (!appliesTo(event)) return
-    if (event.response.ok) return
-    const matched = await isLimitResponse(event.response)
-    if (!matched) return
-    await bumpGeneration(storage, generations, event.sessionID)
-    const affinity = affinityBySession.get(event.sessionID)
-    if (affinity && affinity !== event.sessionID) {
-      await bumpGeneration(storage, generations, affinity)
-    }
-  })
+  // IDs intentionally rotate only when the exit IP epoch changes (not on limit responses), so
+  // prompt caches stay coherent on the same IP.
+  void isLimitResponse
+  void bumpGeneration
+  void affinityBySession
 }

@@ -383,6 +383,9 @@ function basicPage(view, env) {
             toggleRow(ui, "inf-cb-auto-resume-goal", "Auto-resume paused goal",
                 "Resumes a goal paused by a free limit after finding a clean IP.",
                 !!opt.autoResumeGoal, (on) => actions.saveOptions({ autoResumeGoal: on }), busy),
+            toggleRow(ui, "inf-t-identity-rewrite", "Rewrite session IDs",
+                "Rotates session IDs when switching IP. Turn off if cache hits drop.",
+                opt.sessionIdentityRewrite !== false, (on) => actions.saveOptions({ sessionIdentityRewrite: on }), busy),
         ]),
         group(ui, "inf-card-attempts", "Rotation tuning", "", [
             row(ui, "inf-row-country", "Exit country",

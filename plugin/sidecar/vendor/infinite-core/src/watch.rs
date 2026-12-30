@@ -14,7 +14,7 @@ use crate::engine::{
 };
 use crate::host;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -176,15 +176,25 @@ struct WatchState {
     retry_token: u64,
     /// Suppresses late failure events briefly after an explicit user Stop/Cancel.
     stopped_until_ms: f64,
+    /// Completed peer requests observed while waiting for other sessions to finish on the current IP.
+    peer_ok_since_limit: u32,
+    /// Last timestamp (ms) each session was peer-resumed on the current IP, preventing rapid spam loops.
+    peer_last_resumed: HashMap<String, f64>,
 }
+
+/// Number of completed requests from other active sessions on the same IP before resuming waiting
+/// sessions without rotating the exit IP or compacting (preserves prompt cache).
+const PEER_OK_TO_RECOVER: u32 = 3;
+/// Minimum pause (ms) between peer-resume attempts for the same waiting session on the same IP.
+const PEER_RESUME_MIN_INTERVAL_MS: f64 = 45_000.0;
 
 /// Quiet window after Stop/Cancel during which late failure events cannot restart auto-resume.
 const STOP_QUIET_MS: f64 = 15_000.0;
 
 /// How long a failed rotation waits before it is tried again for chats still waiting.
 const LIMIT_RETRY_MS: u64 = 180_000;
-/// Upper bound for a WARP HTTP 429 cooldown wait. Waiting the real cooldown (instead of probing
-/// three times while registration is still refused) is what lets the retry after it rotate again.
+/// Upper bound for a WARP HTTP 429 cooldown wait. Waiting the real cooldown lets the next retry
+/// actually reach rotation instead of probing while registration is still refused.
 const WARP_COOLDOWN_WAIT_MAX_MS: u64 = 16 * 60_000;
 /// Automatic retries in a row; after that only a new limit event or the person starts another.
 const LIMIT_RETRIES: u32 = 3;
@@ -212,6 +222,8 @@ fn wst() -> &'static Mutex<WatchState> {
             attempt_base: 0,
             retry_token: 0,
             stopped_until_ms: 0.0,
+            peer_ok_since_limit: 0,
+            peer_last_resumed: HashMap::new(),
         })
     })
 }
@@ -233,6 +245,36 @@ fn reset_watch_fields(g: &mut WatchState) {
     g.retry_scheduled = false;
     g.attempt_base = 0;
     g.retry_token = 0;
+    reset_peer_recovery(g);
+}
+
+fn reset_peer_recovery(g: &mut WatchState) {
+    g.peer_ok_since_limit = 0;
+    g.peer_last_resumed.clear();
+}
+
+/// Returns pending sessions eligible to resume on the current healthy IP once other active
+/// sessions complete `PEER_OK_TO_RECOVER` requests and at least `PEER_RESUME_MIN_INTERVAL_MS`
+/// has elapsed since the session's previous peer-resume. Always resumes directly without
+/// compacting (unlimited retries while peers keep succeeding) so prompt cache stays warm.
+fn eligible_peer_resumes(
+    pending: &[String],
+    peer_ok: u32,
+    last_resumed: &HashMap<String, f64>,
+    now_ms: f64,
+) -> Vec<String> {
+    if peer_ok < PEER_OK_TO_RECOVER {
+        return Vec::new();
+    }
+    pending
+        .iter()
+        .filter(|id| {
+            last_resumed
+                .get(id.as_str())
+                .is_none_or(|&at| now_ms - at >= PEER_RESUME_MIN_INTERVAL_MS)
+        })
+        .cloned()
+        .collect()
 }
 
 /// Clears every watcher queue, retry timer marker, cooldown and limit-wait record. Called by the
@@ -289,7 +331,7 @@ fn update_watch_state<T>(
 /// The decode has to happen per block, not per chunk: a chunk can end in the middle of a multi-byte
 /// character, and `String::from_utf8_lossy` on the chunk replaced that half with U+FFFD. The block
 /// that followed was then invalid JSON, `limit_session` returned nothing for it, and the free limit
-/// was never acted on â€” silently, since nothing is logged for a block that does not parse.
+/// was never acted on — silently, since nothing is logged for a block that does not parse.
 const MAX_SSE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
 /// Takes the next `\n\n`-terminated block out of `buffer` as text, advancing `search_from` so
@@ -560,12 +602,60 @@ async fn wait_for_other_sessions(
         if blocking.is_empty() {
             return true;
         }
+        if abort_if_pending_empty && !super::engine::is_rotating() {
+            let pending_now = super::engine::pending_snapshot();
+            let now = now_ms();
+            let candidates = {
+                let mut g = wst_lock();
+                let list = eligible_peer_resumes(
+                    &pending_now,
+                    g.peer_ok_since_limit,
+                    &g.peer_last_resumed,
+                    now,
+                );
+                if !list.is_empty() {
+                    g.peer_ok_since_limit = 0;
+                    for id in &list {
+                        g.peer_last_resumed.insert(id.clone(), now);
+                    }
+                }
+                list
+            };
+            if !candidates.is_empty() {
+                let mut woke_any = false;
+                for sid in candidates {
+                    if rotation_cancelled(cancel_at) || is_stopped() || super::engine::is_rotating() {
+                        return false;
+                    }
+                    let res = super::engine::resume_session_no_compact(sid.clone(), Some(cancel_at)).await;
+                    if res.unwrap_or(Value::Bool(false)).as_bool() == Some(true) {
+                        woke_any = true;
+                        let _ = super::engine::pending_remove(&sid);
+                        note_limit_retry_session(&sid, false);
+                    }
+                }
+                if woke_any {
+                    last_count = None;
+                }
+                if woke_any && pending_is_empty() {
+                    let msg = "Other active sessions kept succeeding — resumed waiting session without changing IP".to_string();
+                    let _ = auto_status(msg, Some(true), None);
+                    on_update(StatusEvent {
+                        rotating: false,
+                        recovering: Some(false),
+                        message: String::new(),
+                        ..Default::default()
+                    });
+                    return false;
+                }
+            }
+        }
         let count = blocking.len();
         if last_count != Some(Some(count)) {
             last_count = Some(Some(count));
             let word = if count == 1 { "session" } else { "sessions" };
             let msg = format!(
-                "Free limit reached; waiting for {count} active {word} to finish before changing IPâ€¦"
+                "Free limit reached; waiting for {count} active {word} to finish before changing IP…"
             );
             let _ = auto_status(msg.clone(), None, None);
             on_update(StatusEvent {
@@ -708,7 +798,7 @@ pub fn start_background_watch(
                         continue;
                     }
                     let _ = auto_status(
-                        "the proxy stopped answering, moving to the next oneâ€¦".into(),
+                        "the proxy stopped answering, moving to the next one…".into(),
                         None,
                         None,
                     );
@@ -918,7 +1008,7 @@ pub fn start_background_watch(
                                             rec_guard.finish();
                                             return;
                                         }
-                                        let init_msg = "Free limit reached, changing the IP while the chat waitsâ€¦".to_string();
+                                        let init_msg = "Free limit reached, changing the IP while the chat waits…".to_string();
                                         let _ = auto_status(init_msg.clone(), None, None);
                                         let forever = get_options().ok().and_then(|v| v["rotateForever"].as_bool()).unwrap_or(false);
                                         if stop_changed(stop_gen) || rotation_cancelled(cancel_at) {
@@ -990,6 +1080,24 @@ pub fn start_background_watch(
                             if let Ok(parsed) = infinite_tokens::parse_sse_usage(block)
                                 && let Some(sid) = parsed["sessionID"].as_str().filter(|s| !s.is_empty())
                             {
+                                if !sid.starts_with("ses_probe") {
+                                    let wake = {
+                                        let mut g = wst_lock();
+                                        if !pending_is_empty()
+                                            && !pending_contains(sid)
+                                            && !super::engine::is_rotating()
+                                        {
+                                            g.peer_ok_since_limit =
+                                                g.peer_ok_since_limit.saturating_add(1);
+                                            g.peer_ok_since_limit >= PEER_OK_TO_RECOVER
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if wake {
+                                        active_changed().notify_waiters();
+                                    }
+                                }
                                 let ip = known_ip()
                                     .ok()
                                     .and_then(|v| v.as_str().map(ToOwned::to_owned))
@@ -1233,10 +1341,11 @@ async fn await_rotation_turn(
                 return RetryStep::Stop;
             };
             if is_limit_reason(why) {
-                // Auto keeps WARP as the active route while it is selected, so the cooldown guard
-                // must look at the route, not at autoRoute: otherwise Auto retries WARP during the
-                // HTTP 429 block and burns its retry budget on attempts that never reach rotate.
-                let warp_rem_ms = if mode == "WARP" {
+                let auto_route = opts["autoRoute"].as_bool() == Some(true);
+                // When Auto is active (`autoRoute`), do not pause for the 15-minute WARP
+                // registration HTTP 429 cooldown — let `rotate_until_answer_from` hand off to
+                // Psiphon or Lantern right away.
+                let warp_rem_ms = if mode == "WARP" && !auto_route {
                     super::engine::warp_registration_blocked_remaining_ms()
                 } else {
                     0
@@ -1260,7 +1369,7 @@ async fn await_rotation_turn(
                         )
                     } else {
                         let secs = wait_ms.div_ceil(1_000).max(1);
-                        format!("Waiting {secs}s before retrying exit IP rotationâ€¦")
+                        format!("Waiting {secs}s before retrying exit IP rotation…")
                     };
                     let _ = auto_status(msg.clone(), None, None);
                     if stop_changed(stop_gen) || rotation_cancelled(cancel_at) {
@@ -1437,6 +1546,38 @@ async fn trigger_rotate_async(
         }
         return;
     }
+    if is_limit_reason(&why) {
+        let mut compacted_any = false;
+        for sid in super::engine::pending_snapshot() {
+            if stop_changed(stop_gen) || rotation_cancelled(cancel_at) {
+                let _ = unlock_epoch(epoch);
+                if let Some(g) = rec_guard {
+                    g.finish();
+                }
+                return;
+            }
+            if super::engine::try_compact_on_current_ip(&sid, Some(cancel_at)).await {
+                compacted_any = true;
+                let _ = super::engine::pending_remove(&sid);
+                note_limit_retry_session(&sid, false);
+            }
+        }
+        if compacted_any && pending_is_empty() {
+            let _ = unlock_epoch(epoch);
+            if let Some(g) = rec_guard {
+                g.finish();
+            }
+            let msg = "Compacted and resumed on current IP without switching".to_string();
+            let _ = auto_status(msg, Some(true), None);
+            on_update(StatusEvent {
+                rotating: false,
+                recovering: Some(false),
+                message: String::new(),
+                ..Default::default()
+            });
+            return;
+        }
+    }
     let now = now_ms();
     if update_watch_state(stop_gen, cancel_at, |g| {
         g.last = now;
@@ -1450,7 +1591,7 @@ async fn trigger_rotate_async(
         }
         return;
     }
-    let start_msg = format!("{why}, changing the IPâ€¦");
+    let start_msg = format!("{why}, changing the IP…");
     let _ = auto_status(start_msg.clone(), None, None);
     let opts = get_options().unwrap_or(Value::Null);
     let budget = opts["attempts"].as_i64().unwrap_or(15);
@@ -1506,8 +1647,12 @@ async fn trigger_rotate_async(
             .ok()
             .and_then(|v| v.as_str().map(ToOwned::to_owned))
             .unwrap_or_default();
+        let auto_route = get_options()
+            .ok()
+            .and_then(|v| v["autoRoute"].as_bool())
+            .unwrap_or(false);
         let rate_limited = r["rateLimited"].as_bool() == Some(true);
-        let wait_ms = if rate_limited && cur_mode == "WARP" {
+        let wait_ms = if rate_limited && cur_mode == "WARP" && !auto_route {
             let rem = super::engine::warp_registration_blocked_remaining_ms();
             if rem > 0 {
                 rem.min(WARP_COOLDOWN_WAIT_MAX_MS)
@@ -1569,7 +1714,7 @@ async fn trigger_rotate_async(
             let msg = if rate_limited && !raw_msg.is_empty() {
                 format!("{raw_msg} (retrying in {retry_lbl})")
             } else if let Some(e) = err_msg.as_deref().filter(|s| !s.is_empty()) {
-                format!("{e} â€” trying again in {retry_lbl}")
+                format!("{e} — trying again in {retry_lbl}")
             } else {
                 format!("no working address yet; waiting chats stay paused, trying again in {retry_lbl}")
             };
@@ -1647,6 +1792,7 @@ async fn trigger_rotate_async(
         g.attempt_base = 0;
         g.cooldown_until = 0.0;
         g.cooldown_mode.clear();
+        reset_peer_recovery(g);
     })
     .is_none()
     {
@@ -1884,6 +2030,8 @@ mod tests {
             attempt_base: 5,
             retry_token: 11,
             stopped_until_ms: 0.0,
+            peer_ok_since_limit: 5,
+            peer_last_resumed: [("ses_x".to_string(), 100.0)].into_iter().collect(),
         };
         super::reset_watch_fields(&mut g);
         assert_eq!(g.last, 0.0);
@@ -1895,6 +2043,41 @@ mod tests {
         assert!(!g.retry_scheduled);
         assert_eq!(g.attempt_base, 0);
         assert_eq!(g.retry_token, 0);
+        assert_eq!(g.peer_ok_since_limit, 0);
+        assert!(g.peer_last_resumed.is_empty());
+    }
+
+    #[test]
+    fn peer_recovery_resumes_without_compacting_or_retry_cap() {
+        use std::collections::HashMap;
+        use super::{PEER_OK_TO_RECOVER, PEER_RESUME_MIN_INTERVAL_MS, eligible_peer_resumes};
+
+        let pending = vec!["ses_a".to_string(), "ses_b".to_string()];
+        let empty: HashMap<String, f64> = HashMap::new();
+        assert!(eligible_peer_resumes(&pending, 0, &empty, 100_000.0).is_empty());
+        assert!(eligible_peer_resumes(&pending, 2, &empty, 100_000.0).is_empty());
+        assert_eq!(eligible_peer_resumes(&pending, PEER_OK_TO_RECOVER, &empty, 100_000.0), pending);
+        assert_eq!(eligible_peer_resumes(&pending, PEER_OK_TO_RECOVER + 10, &empty, 100_000.0), pending);
+
+        let last: HashMap<String, f64> = [("ses_a".to_string(), 100_000.0)].into_iter().collect();
+        assert_eq!(
+            eligible_peer_resumes(
+                &pending,
+                PEER_OK_TO_RECOVER,
+                &last,
+                100_000.0 + PEER_RESUME_MIN_INTERVAL_MS - 1.0,
+            ),
+            vec!["ses_b".to_string()]
+        );
+        assert_eq!(
+            eligible_peer_resumes(
+                &pending,
+                PEER_OK_TO_RECOVER,
+                &last,
+                100_000.0 + PEER_RESUME_MIN_INTERVAL_MS,
+            ),
+            pending
+        );
     }
 
     #[test]
@@ -1910,6 +2093,8 @@ mod tests {
             attempt_base: 0,
             retry_token: 7,
             stopped_until_ms: 0.0,
+            peer_ok_since_limit: 0,
+            peer_last_resumed: std::collections::HashMap::new(),
         };
         super::clear_retry_scheduled(&mut g, 6);
         assert!(g.retry_scheduled);

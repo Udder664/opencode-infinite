@@ -122,6 +122,9 @@ pub(self) struct Saved {
     /// Opt-in: tunnel free-list proxies through WARP first (app → WARP → proxy → target), so the
     /// pool proxy never sees the real address and WARP never sees the final target.
     chain_proxies_via_warp: bool,
+    /// Rewrite outbound session correlation headers and `prompt_cache_key` fields per IP epoch.
+    /// Defaults to `true`; users experiencing cache-hit regressions can turn it off in Settings.
+    session_identity_rewrite: bool,
 }
 
 #[derive(Default)]
@@ -254,6 +257,21 @@ pub fn pending_take_all() -> Vec<String> {
         .unwrap_or_default()
 }
 
+pub(crate) fn pending_snapshot() -> Vec<String> {
+    pending_set()
+        .lock()
+        .ok()
+        .map(|g| g.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+pub(crate) fn pending_remove(session_id: &str) -> bool {
+    pending_set()
+        .lock()
+        .ok()
+        .is_some_and(|mut g| g.remove(session_id))
+}
+
 fn attempts_of(v: Option<&Value>) -> i64 {
     match v.and_then(|x| x.as_f64()) {
         Some(n) if n.is_finite() => (n.round() as i64).clamp(15, 50),
@@ -334,6 +352,7 @@ pub(self) fn load_saved() -> Saved {
             chain_proxies_via_warp: raw["chainProxiesViaWarp"].as_bool().unwrap_or(false),
             rotate_forever: raw["rotateForever"].as_bool().unwrap_or(false),
             auto_resume_goal: raw["autoResumeGoal"].as_bool().unwrap_or(false),
+            session_identity_rewrite: raw["sessionIdentityRewrite"].as_bool().unwrap_or(true),
             urn_proxy: raw["urnProxy"].as_str().unwrap_or("").to_string(),
             urn_client: raw["urnClient"].as_str().unwrap_or("").to_string(),
         },
@@ -342,6 +361,7 @@ pub(self) fn load_saved() -> Saved {
             auto: true,
             auto_route: true,
             attempts: 15,
+            session_identity_rewrite: true,
             ..Saved::default()
         },
     };
@@ -379,6 +399,7 @@ pub(self) fn save_saved(s: &Saved) -> Result<(), String> {
         "chainProxiesViaWarp": s.chain_proxies_via_warp,
         "rotateForever": s.rotate_forever,
         "autoResumeGoal": s.auto_resume_goal,
+        "sessionIdentityRewrite": s.session_identity_rewrite,
     });
     // Write beside the file and rename over it before committing in-memory state so a failed disk
     // write never leaves memory and disk silently diverged.
@@ -763,6 +784,7 @@ pub fn get_options() -> Result<Value, String> {
         "chainProxiesViaWarp": s.chain_proxies_via_warp,
         "rotateForever": s.rotate_forever,
         "autoResumeGoal": s.auto_resume_goal,
+        "sessionIdentityRewrite": s.session_identity_rewrite,
     }))
 }
 
@@ -1014,6 +1036,9 @@ pub async fn set_options(next: Value) -> Result<Value, String> {
         }
         if let Some(b) = next["autoResumeGoal"].as_bool() {
             s.auto_resume_goal = b;
+        }
+        if let Some(b) = next["sessionIdentityRewrite"].as_bool() {
+            s.session_identity_rewrite = b;
         }
     })?;
     if fail_closed_off {
@@ -2044,12 +2069,18 @@ pub async fn check_ip() -> Result<Value, String> {
         }
     }
     if let Some(ref addr) = ip {
-        let note = if let Ok(mut g) = st().lock() {
+        let (ip_changed, note) = if let Ok(mut g) = st().lock() {
+            let changed = g.known.get(&mode).map(String::as_str) != Some(addr.as_str());
             g.known.insert(mode, addr.clone());
-            g.auto_note.clone()
+            (changed, g.auto_note.clone())
         } else {
-            String::new()
+            (false, String::new())
         };
+        if ip_changed {
+            // Rotating proxies can swap the exit IP behind the same `host:port`, so bump the
+            // epoch here without dropping active tunnels mid-stream.
+            bump_egress_epoch();
+        }
         return Ok(serde_json::json!({ "ok": true, "ip": addr, "message": note }));
     }
     let (last, is_locked, note) = st()
@@ -2308,15 +2339,25 @@ pub(crate) async fn rotate_until_answer_from(
     if !rotated {
         net["mode"] = Value::String(if before.is_empty() { "WARP".into() } else { before.clone() });
         if net["rateLimited"].as_bool() == Some(true) {
-            if load_saved().auto_route
-                && let Some(command) = cli_command()
-                && let Some(next) = auto_next(&command).await
-            {
-                if next["ok"].as_bool() == Some(true)
-                    || next["superseded"].as_bool() == Some(true)
-                    || next["stopped"].as_bool() == Some(true)
-                {
-                    return Ok(next);
+            if load_saved().auto_route {
+                match cli_command() {
+                    Some(command) => {
+                        if let Some(next) = auto_next(&command).await {
+                            if next["ok"].as_bool() == Some(true)
+                                || next["superseded"].as_bool() == Some(true)
+                                || next["stopped"].as_bool() == Some(true)
+                            {
+                                return Ok(next);
+                            }
+                        }
+                    }
+                    None => {
+                        let _ = auto_status(
+                            "Auto: WARP registration rate-limited (HTTP 429), cannot probe fallback routes because opencode-cli was not found.".into(),
+                            None,
+                            None,
+                        );
+                    }
                 }
             }
             net["tries"] = Value::from((base + 1) as u64);
@@ -2724,11 +2765,20 @@ pub(super) async fn auto_next(command: &[String]) -> Option<Value> {
         if stop_changed(stop_gen) {
             return Some(stopped_value(load_saved().mode));
         }
-        let Ok(v) = switch_mode_inner((*mode).into(), false).await else {
-            if stop_changed(stop_gen) {
-                return Some(stopped_value(load_saved().mode));
+        let label = probe::mode_label(mode);
+        let v = match switch_mode_inner((*mode).into(), false).await {
+            Ok(v) => v,
+            Err(e) => {
+                if stop_changed(stop_gen) {
+                    return Some(stopped_value(load_saved().mode));
+                }
+                let _ = auto_status(
+                    format!("Auto: fallback to {label} failed ({e})"),
+                    None,
+                    None,
+                );
+                continue;
             }
-            continue;
         };
         if stop_changed(stop_gen) {
             return Some(stopped_value(load_saved().mode));
@@ -2736,13 +2786,28 @@ pub(super) async fn auto_next(command: &[String]) -> Option<Value> {
         if v["superseded"].as_bool() == Some(true) {
             return Some(v);
         }
-        if v["ok"].as_bool() == Some(true) && probe_state(command.to_vec(), None).await == "ok" {
+        if v["ok"].as_bool() != Some(true) {
+            let reason = v["message"].as_str().filter(|s| !s.is_empty()).unwrap_or("did not connect");
+            let _ = auto_status(
+                format!("Auto: fallback to {label} unavailable ({reason})"),
+                None,
+                None,
+            );
+            continue;
+        }
+        let state = probe_state(command.to_vec(), None).await;
+        if state == "ok" {
             if stop_changed(stop_gen) {
                 return Some(stopped_value(load_saved().mode));
             }
             set_auto_blocked(false);
             return Some(remember_result(v));
         }
+        let _ = auto_status(
+            format!("Auto: fallback {label} connected but probe returned '{state}'"),
+            None,
+            None,
+        );
     }
     if cut_after(start) {
         return Some(superseded());
@@ -2931,8 +2996,15 @@ pub fn diagnostics_logs() -> Result<Value, String> {
         String::new()
     };
     let notes = if notes.is_empty() { "  (none)".into() } else { notes };
+    let saved = load_saved();
+    let cli_found = cli_command().is_some();
+    let warp_cd_s = warp_registration_blocked_remaining_ms().div_ceil(1_000);
     Ok(Value::String(format!(
-        "recent status:\n{notes}\nWARP log:\n{}\nTor log:\n{}",
+        "engine: autoRoute={} cliFound={} warpCooldownSecs={} sessionIdentityRewrite={}\nrecent status:\n{notes}\nWARP log:\n{}\nTor log:\n{}",
+        saved.auto_route,
+        cli_found,
+        warp_cd_s,
+        saved.session_identity_rewrite,
         tail(warp::log_path()),
         tail(user_data_dir().join("tor").join("tor.log"))
     )))
@@ -3138,6 +3210,85 @@ pub fn find_trailing_barren_resume_id(msgs: Vec<Value>) -> Result<Option<String>
     Ok(earliest)
 }
 
+/// Finds the earliest message ID in a trailing barren `provider.free-limit` run so the FIRST
+/// "You've used today's free messages." row is also cleaned up via `/revert/stage` (not just the
+/// second barren `continue`). Stops immediately at any productive assistant message, real user
+/// message, non-auto-resume synthetic message, or non-limit failure.
+pub(crate) fn find_trailing_free_limit_error_id(msgs: &[Value]) -> Option<String> {
+    let mut earliest: Option<String> = None;
+    let mut saw_free_limit = false;
+    for raw in msgs.iter().rev() {
+        let m = raw.get("info").filter(|v| !v.is_null()).unwrap_or(raw);
+        let m_type = m["type"]
+            .as_str()
+            .or_else(|| m["role"].as_str())
+            .unwrap_or("");
+        let raw_text = m["text"].as_str().unwrap_or("").trim();
+        let m_text = raw_text.to_ascii_lowercase();
+        match m_type {
+            "user" => {
+                let has_extras = m["files"].as_array().is_some_and(|a| !a.is_empty())
+                    || m["agents"].as_array().is_some_and(|a| !a.is_empty())
+                    || m["skills"].as_array().is_some_and(|a| !a.is_empty());
+                if m_text == "continue" && !has_extras && saw_free_limit {
+                    if let Some(id) = m["id"].as_str().filter(|s| !s.is_empty()) {
+                        earliest = Some(id.to_string());
+                    }
+                    continue;
+                }
+                break;
+            }
+            "synthetic" => {
+                if is_auto_resume_marker(m, raw_text) && saw_free_limit {
+                    if let Some(id) = m["id"].as_str().filter(|s| !s.is_empty()) {
+                        earliest = Some(id.to_string());
+                    }
+                    continue;
+                }
+                break;
+            }
+            "assistant" => {
+                if assistant_has_output(raw, m) {
+                    break;
+                }
+                let err_ty = m["error"]["type"].as_str().unwrap_or("").to_ascii_lowercase();
+                let err_name = m["error"]["name"].as_str().unwrap_or("").to_ascii_lowercase();
+                let err_msg = m["error"]["message"].as_str().unwrap_or("").to_ascii_lowercase();
+                let is_limit = err_ty.contains("free-limit")
+                    || err_name.contains("freeusagelimit")
+                    || err_msg.contains("free usage limit");
+                if is_limit {
+                    saw_free_limit = true;
+                    if let Some(id) = m["id"].as_str().filter(|s| !s.is_empty()) {
+                        earliest = Some(id.to_string());
+                    }
+                    continue;
+                }
+                break;
+            }
+            "idle" => {
+                let err_ty = m["error"]["type"].as_str().unwrap_or("").to_ascii_lowercase();
+                let err_name = m["error"]["name"].as_str().unwrap_or("").to_ascii_lowercase();
+                let err_msg = m["error"]["message"].as_str().unwrap_or("").to_ascii_lowercase();
+                let is_limit = err_ty.contains("free-limit")
+                    || err_name.contains("freeusagelimit")
+                    || err_msg.contains("free usage limit");
+                if is_limit {
+                    saw_free_limit = true;
+                    if let Some(id) = m["id"].as_str().filter(|s| !s.is_empty()) {
+                        earliest = Some(id.to_string());
+                    }
+                    continue;
+                }
+                break;
+            }
+            "system" => continue,
+            _ => break,
+        }
+    }
+    saw_free_limit.then_some(earliest).flatten()
+}
+
 /// Port of `resumeSession` (`infinite.ts:1727`).
 pub async fn resume_session(session_id: String) -> Result<Value, String> {
     resume_session_impl(session_id).await
@@ -3149,6 +3300,23 @@ pub async fn resume_session_cancellable(
     cancel_at: Option<u64>,
 ) -> Result<Value, String> {
     probe::resume_session_cancellable_impl(session_id, cancel_at).await
+}
+
+/// Resumes a session on the current exit IP without triggering `/compact`.
+pub(crate) async fn resume_session_no_compact(
+    session_id: String,
+    cancel_at: Option<u64>,
+) -> Result<Value, String> {
+    probe::resume_session_no_compact_impl(session_id, cancel_at).await
+}
+
+/// Tries compacting + resuming `session_id` on the current IP before switching IPs when it has
+/// already hit consecutive barren limits on this same IP.
+pub(crate) async fn try_compact_on_current_ip(
+    session_id: &str,
+    cancel_at: Option<u64>,
+) -> bool {
+    probe::try_compact_on_current_ip_impl(session_id, cancel_at).await
 }
 
 /// Returns `true` once if the last `resume_session` aborted because compaction hit
@@ -3504,6 +3672,54 @@ mod tests {
             api_idle("msg_293ba01aa001sfR4zZUWBFF2A5", "failed"),
         ]);
         assert_eq!(find_trailing_barren_resume_id(msgs).unwrap(), None);
+    }
+
+    #[test]
+    fn trailing_free_limit_error_id_cleans_first_limit_without_touching_output() {
+        use super::find_trailing_free_limit_error_id;
+
+        // First free-limit failure right after a productive turn (no `continue` yet).
+        let first_hit = vec![
+            api_user("msg_u1", "do work"),
+            api_reply("msg_a1", &[("text", "done step 1")]),
+            api_failed_reply("msg_lim_1"),
+            api_idle("msg_idle_1", "failed"),
+        ];
+        assert_eq!(
+            find_trailing_free_limit_error_id(&first_hit).as_deref(),
+            Some("msg_lim_1")
+        );
+
+        // Second free-limit failure after an auto-resume cleans BOTH the first error and resume.
+        let mut second_hit = first_hit.clone();
+        second_hit.extend(api_failed_turn(
+            "msg_cont_2",
+            "msg_lim_2",
+            "msg_idle_2",
+        ));
+        assert_eq!(
+            find_trailing_free_limit_error_id(&second_hit).as_deref(),
+            Some("msg_lim_1")
+        );
+
+        // Productive turn after an earlier free-limit error must NOT be reverted.
+        let mut recovered = first_hit;
+        recovered.push(api_reply("msg_a2", &[("text", "recovered")]));
+        recovered.push(api_idle("msg_idle_ok", "succeeded"));
+        assert_eq!(find_trailing_free_limit_error_id(&recovered), None);
+
+        // Non-limit error must NOT be reverted by free-limit cleanup.
+        let other_err = vec![
+            api_user("msg_u1", "do work"),
+            serde_json::json!({
+                "id": "msg_err_net",
+                "type": "assistant",
+                "content": [],
+                "finish": "error",
+                "error": { "type": "provider.transport", "message": "ECONNRESET" }
+            }),
+        ];
+        assert_eq!(find_trailing_free_limit_error_id(&other_err), None);
     }
 
     #[test]
