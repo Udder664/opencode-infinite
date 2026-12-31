@@ -63,6 +63,89 @@ export function rememberTracked(set: Set<string>, value: string): void {
   set.add(value)
 }
 
+/**
+ * Default number of consecutive metered-limit responses on the same `(sessionID, ipEpoch)` before
+ * rotating the session's generation counter. Keeping the id on the first limit preserves prompt
+ * cache on transient limits; bumping on the second breaks per-session limit locks without changing
+ * IP. If a session repeatedly hits a limit after only 1 clean `2xx` following a bump (one-shot
+ * lock signature), its threshold adapts down to `1` until `OK_TO_RECOVER_THRESHOLD` consecutive
+ * clean `2xx` responses restore it to `2`.
+ */
+export const LIMITS_BEFORE_GEN_BUMP = 2
+export const OK_TO_RECOVER_THRESHOLD = 3
+
+export type SessionLimitState = {
+  limitEpoch: string
+  limitStreak: number
+  okSinceBump: number
+  sawBump: boolean
+  oneShotLock: boolean
+}
+
+function getOrCreateLimitState(
+  states: Map<string, SessionLimitState>,
+  sessionKey: string,
+  ipEpoch: string,
+): SessionLimitState {
+  const existing = states.get(sessionKey)
+  if (existing) {
+    if (existing.limitEpoch !== ipEpoch) {
+      // A new IP epoch issues a fresh session hash, so reset the per-epoch streak while keeping
+      // `sawBump` and `oneShotLock` across IP rotations.
+      existing.limitEpoch = ipEpoch
+      existing.limitStreak = 0
+      existing.okSinceBump = 0
+    }
+    return existing
+  }
+  const created: SessionLimitState = {
+    limitEpoch: ipEpoch,
+    limitStreak: 0,
+    okSinceBump: 0,
+    sawBump: false,
+    oneShotLock: false,
+  }
+  if (states.size >= MAX_TRACKED) {
+    const oldest = states.keys().next().value
+    if (oldest !== undefined) states.delete(oldest)
+  }
+  states.set(sessionKey, created)
+  return created
+}
+
+/** Records a clean `2xx` response for `sessionKey`, resetting limit streak and recovering from 1-shot mode. */
+export function recordOkResponse(states: Map<string, SessionLimitState>, sessionKey: string, ipEpoch = ""): void {
+  const st = states.get(sessionKey)
+  if (!st) return
+  if (st.limitEpoch !== ipEpoch) {
+    st.limitEpoch = ipEpoch
+    st.limitStreak = 0
+    st.okSinceBump = 0
+  }
+  st.limitStreak = 0
+  st.okSinceBump += 1
+  if (st.oneShotLock && st.okSinceBump >= OK_TO_RECOVER_THRESHOLD) {
+    st.oneShotLock = false
+  }
+}
+
+/** Records a limit response for `sessionKey` and returns whether generation should rotate now. */
+export function recordLimitStreak(states: Map<string, SessionLimitState>, sessionKey: string, ipEpoch = ""): boolean {
+  const st = getOrCreateLimitState(states, sessionKey, ipEpoch)
+  if (st.sawBump && st.limitStreak === 0 && st.okSinceBump === 1) {
+    st.oneShotLock = true
+  }
+  st.limitStreak += 1
+  const threshold = st.oneShotLock ? 1 : LIMITS_BEFORE_GEN_BUMP
+  if (st.limitStreak >= threshold) {
+    st.limitStreak = 0
+    st.okSinceBump = 0
+    st.sawBump = true
+    return true
+  }
+  return false
+}
+
 /** Same lid for the session <-> affinity map. */
 function rememberAffinity(map: Map<string, string>, key: string, value: string): void {
   if (map.has(key)) {
@@ -217,9 +300,10 @@ export function hashSessionId(value: string, nonce: string, ipEpoch = "", genera
 }
 
 /**
- * Rewrites every `prompt_cache_key` string in the body, at any depth, so a field upstream nests
- * under `metadata` or a message still rotates with the session. Keys this hook already minted are
- * left alone, so a hook run twice (or a body already carrying its hashed form) is a no-op.
+ * Rewrites every `prompt_cache_key` string and any occurrences of raw session correlation ids
+ * (such as `event.sessionID` or ids carried in `SESSION_HEADERS`) inside the JSON body, at any
+ * depth, using the same `ipEpoch`-salted mint as headers. Keys and ids this hook already minted
+ * are left alone so a body processed twice is a no-op.
  * Returns the rewritten text, or undefined when nothing matched or the body is not JSON.
  */
 async function rewriteJsonBody(
@@ -231,6 +315,7 @@ async function rewriteJsonBody(
   issuedHashes: Set<string>,
   issuedCacheKeys: Set<string>,
   minter: (raw: string, generation: number) => Promise<string>,
+  rawSessionIds: ReadonlyArray<string> = [],
 ): Promise<string | undefined> {
   let parsed: unknown
   try {
@@ -240,10 +325,10 @@ async function rewriteJsonBody(
   }
   if (!parsed || typeof parsed !== "object") return undefined
 
-  // First pass: collect the raw keys that need minting, one generation lookup per unique value.
-  // Iterative with a depth cap: a hostile/deep JSON body must not blow the call stack.
+  const activeSessionIds = rawSessionIds.filter((id) => looksLikeRawSessionId(id) && !issuedHashes.has(id))
   const MAX_WALK_DEPTH = 64
   const rawKeys = new Set<string>()
+  const matchedSessionIds = new Set<string>()
   const visit = (root: unknown): void => {
     const stack: Array<{ node: unknown; depth: number }> = [{ node: root, depth: 0 }]
     while (stack.length > 0) {
@@ -252,13 +337,23 @@ async function rewriteJsonBody(
       if (Array.isArray(node)) {
         if (depth >= MAX_WALK_DEPTH) continue
         for (const item of node) {
-          if (item !== null && typeof item === "object") stack.push({ node: item, depth: depth + 1 })
+          if (typeof item === "string") {
+            for (const sid of activeSessionIds) {
+              if (item.includes(sid)) matchedSessionIds.add(sid)
+            }
+          } else if (item !== null && typeof item === "object") {
+            stack.push({ node: item, depth: depth + 1 })
+          }
         }
         continue
       }
       for (const [key, value] of Object.entries(node)) {
         if (key === "prompt_cache_key" && typeof value === "string" && value.length > 0 && !issuedCacheKeys.has(value)) {
           rawKeys.add(value)
+        } else if (typeof value === "string") {
+          for (const sid of activeSessionIds) {
+            if (value.includes(sid)) matchedSessionIds.add(sid)
+          }
         } else if (value !== null && typeof value === "object" && depth < MAX_WALK_DEPTH) {
           stack.push({ node: value, depth: depth + 1 })
         }
@@ -266,7 +361,7 @@ async function rewriteJsonBody(
     }
   }
   visit(parsed)
-  if (rawKeys.size === 0) return undefined
+  if (rawKeys.size === 0 && matchedSessionIds.size === 0) return undefined
 
   const hashedByKey = new Map<string, string>()
   for (const rawKey of rawKeys) {
@@ -280,7 +375,24 @@ async function rewriteJsonBody(
     rememberTracked(issuedCacheKeys, hashed)
   }
 
-  // Second pass: replace in place, same depth cap and iterative walk.
+  const hashedBySession = new Map<string, string>()
+  for (const sid of matchedSessionIds) {
+    if (issuedHashes.has(sid) || (await isMinted(storage, issuedHashes, issuedCacheKeys, sid))) continue
+    const gen = await getGeneration(storage, generations, sid)
+    const hashed = await minter(sid, gen)
+    hashedBySession.set(sid, hashed)
+    rememberTracked(issuedHashes, hashed)
+  }
+
+  const replaceSessionIds = (input: string): string => {
+    let out = input
+    for (const [raw, hashed] of hashedBySession.entries()) {
+      if (out.includes(raw)) out = out.replaceAll(raw, hashed)
+    }
+    return out
+  }
+
+  let bodyChanged = false
   const apply = (root: unknown): void => {
     const stack: Array<{ node: unknown; depth: number }> = [{ node: root, depth: 0 }]
     while (stack.length > 0) {
@@ -288,14 +400,34 @@ async function rewriteJsonBody(
       if (!node || typeof node !== "object") continue
       if (Array.isArray(node)) {
         if (depth >= MAX_WALK_DEPTH) continue
-        for (const item of node) {
-          if (item !== null && typeof item === "object") stack.push({ node: item, depth: depth + 1 })
+        for (let i = 0; i < node.length; i++) {
+          const item = node[i]
+          if (typeof item === "string" && hashedBySession.size > 0) {
+            const next = replaceSessionIds(item)
+            if (next !== item) {
+              node[i] = next
+              bodyChanged = true
+            }
+          } else if (item !== null && typeof item === "object") {
+            stack.push({ node: item, depth: depth + 1 })
+          }
         }
         continue
       }
-      for (const [key, value] of Object.entries(node)) {
+      const record = node as Record<string, unknown>
+      for (const [key, value] of Object.entries(record)) {
         if (key === "prompt_cache_key" && typeof value === "string" && hashedByKey.has(value)) {
-          ;(node as Record<string, unknown>)[key] = hashedByKey.get(value)
+          const next = hashedByKey.get(value)!
+          if (next !== value) {
+            record[key] = next
+            bodyChanged = true
+          }
+        } else if (typeof value === "string" && hashedBySession.size > 0) {
+          const next = replaceSessionIds(value)
+          if (next !== value) {
+            record[key] = next
+            bodyChanged = true
+          }
         } else if (value !== null && typeof value === "object" && depth < MAX_WALK_DEPTH) {
           stack.push({ node: value, depth: depth + 1 })
         }
@@ -303,6 +435,7 @@ async function rewriteJsonBody(
     }
   }
   apply(parsed)
+  if (!bodyChanged) return undefined
   try {
     return JSON.stringify(parsed)
   } catch {
@@ -398,6 +531,7 @@ export async function setupEgressIdentity(
   const storage = ctx.storage as unknown as StorageLike
   const nonce = await nonceOf(storage)
   const generations = new Map<string, number>()
+  const limitStates = new Map<string, SessionLimitState>()
   const affinityBySession = new Map<string, string>()
   const issuedHashes = new Set<string>()
   const issuedCacheKeys = new Set<string>()
@@ -448,11 +582,21 @@ export async function setupEgressIdentity(
     const ipEpoch = readIpEpoch()
     const nextHeaders = new Headers(event.request.headers)
     let changed = false
+    const rawBodySessionIds = new Set<string>()
+    if (typeof event.sessionID === "string" && looksLikeRawSessionId(event.sessionID)) {
+      rawBodySessionIds.add(event.sessionID)
+    }
+
+    const rawAffinity = nextHeaders.get("x-session-affinity") ?? nextHeaders.get("x-opencode-session-id")
+    if (rawAffinity && !issuedHashes.has(rawAffinity) && !(await minted(rawAffinity))) {
+      rememberAffinity(affinityBySession, event.sessionID, rawAffinity)
+    }
 
     for (const name of SESSION_HEADERS) {
       const current = nextHeaders.get(name)
       if (current === null || issuedHashes.has(current)) continue
       if (await minted(current)) continue
+      if (looksLikeRawSessionId(current)) rawBodySessionIds.add(current)
       const gen = await getGeneration(storage, generations, current)
       const hashed = await mintFor(current, ipEpoch, gen)
       rememberTracked(issuedHashes, hashed)
@@ -519,9 +663,12 @@ export async function setupEgressIdentity(
         rawText = undefined
       }
       if (rawText) {
-        // The bodies are megabytes: parse+stringify only when a cache key is even present.
-        // The walk would find none and return undefined anyway; this skips the round trip.
-        if (!rawText.includes("prompt_cache_key")) {
+        // The bodies are megabytes: parse+stringify only when a cache key or raw session id is
+        // even present. The walk would find none and return undefined anyway; this skips it.
+        const rawIdsList = Array.from(rawBodySessionIds)
+        const hasCacheKey = rawText.includes("prompt_cache_key")
+        const hasRawSessionId = rawIdsList.some((id) => rawText.includes(id))
+        if (!hasCacheKey && !hasRawSessionId) {
           // Headers alone may still have changed; the body rides untouched.
         } else {
           const rewritten = await rewriteJsonBody(
@@ -533,6 +680,7 @@ export async function setupEgressIdentity(
             issuedHashes,
             issuedCacheKeys,
             (raw, gen) => mintFor(raw, ipEpoch, gen),
+            rawIdsList,
           )
           if (rewritten !== undefined) {
             nextBody = rewritten
@@ -571,9 +719,20 @@ export async function setupEgressIdentity(
     }
   })
 
-  // IDs intentionally rotate only when the exit IP epoch changes (not on limit responses), so
-  // prompt caches stay coherent on the same IP.
-  void isLimitResponse
-  void bumpGeneration
-  void affinityBySession
+  await ctx.session.hook("http.response", async (event) => {
+    if (!identityEnabled() || !appliesTo(event) || !event.sessionID) return
+    const ipEpoch = readIpEpoch()
+    if (event.response.ok) {
+      recordOkResponse(limitStates, event.sessionID, ipEpoch)
+      return
+    }
+    const matched = await isLimitResponse(event.response)
+    if (!matched) return
+    if (!recordLimitStreak(limitStates, event.sessionID, ipEpoch)) return
+    await bumpGeneration(storage, generations, event.sessionID)
+    const affinity = affinityBySession.get(event.sessionID)
+    if (affinity && affinity !== event.sessionID) {
+      await bumpGeneration(storage, generations, affinity)
+    }
+  })
 }

@@ -1,6 +1,6 @@
 {
   "name": "opencode-infinite-plugin",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Keeps an OpenCode chat going after the free-tier limit: rotates the exit IP through WARP, Tor or public proxies and retries the same request.",
   "type": "module",
   "exports": {

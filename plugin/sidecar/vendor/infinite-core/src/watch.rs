@@ -180,12 +180,18 @@ struct WatchState {
     peer_ok_since_limit: u32,
     /// Last timestamp (ms) each session was peer-resumed on the current IP, preventing rapid spam loops.
     peer_last_resumed: HashMap<String, f64>,
+    /// Sessions that completed at least one clean request since their last peer-resume; these
+    /// qualify for the shorter `PEER_RESUME_FAST_INTERVAL_MS` cooldown after a fresh limit hit.
+    peer_succeeded_since_resume: HashSet<String>,
 }
 
 /// Number of completed requests from other active sessions on the same IP before resuming waiting
 /// sessions without rotating the exit IP or compacting (preserves prompt cache).
 const PEER_OK_TO_RECOVER: u32 = 3;
-/// Minimum pause (ms) between peer-resume attempts for the same waiting session on the same IP.
+/// Short pause (ms) when a session succeeded since its previous peer-resume (e.g. productive
+/// one-shot `gen` rotation), keeping throughput high while `PEER_OK_TO_RECOVER` guards IP health.
+const PEER_RESUME_FAST_INTERVAL_MS: f64 = 10_000.0;
+/// Full pause (ms) when a session hit a limit again without succeeding since its last peer-resume.
 const PEER_RESUME_MIN_INTERVAL_MS: f64 = 45_000.0;
 
 /// Quiet window after Stop/Cancel during which late failure events cannot restart auto-resume.
@@ -224,6 +230,7 @@ fn wst() -> &'static Mutex<WatchState> {
             stopped_until_ms: 0.0,
             peer_ok_since_limit: 0,
             peer_last_resumed: HashMap::new(),
+            peer_succeeded_since_resume: HashSet::new(),
         })
     })
 }
@@ -251,16 +258,19 @@ fn reset_watch_fields(g: &mut WatchState) {
 fn reset_peer_recovery(g: &mut WatchState) {
     g.peer_ok_since_limit = 0;
     g.peer_last_resumed.clear();
+    g.peer_succeeded_since_resume.clear();
 }
 
 /// Returns pending sessions eligible to resume on the current healthy IP once other active
-/// sessions complete `PEER_OK_TO_RECOVER` requests and at least `PEER_RESUME_MIN_INTERVAL_MS`
-/// has elapsed since the session's previous peer-resume. Always resumes directly without
-/// compacting (unlimited retries while peers keep succeeding) so prompt cache stays warm.
+/// sessions complete `PEER_OK_TO_RECOVER` requests and the session's cooldown has elapsed:
+/// `PEER_RESUME_FAST_INTERVAL_MS` (10s) if the session succeeded since its last peer-resume,
+/// or `PEER_RESUME_MIN_INTERVAL_MS` (45s) on repeated barren retries. Always resumes directly
+/// without compacting (unlimited retries while peers keep succeeding) so prompt cache stays warm.
 fn eligible_peer_resumes(
     pending: &[String],
     peer_ok: u32,
     last_resumed: &HashMap<String, f64>,
+    succeeded_since_resume: &HashSet<String>,
     now_ms: f64,
 ) -> Vec<String> {
     if peer_ok < PEER_OK_TO_RECOVER {
@@ -269,9 +279,14 @@ fn eligible_peer_resumes(
     pending
         .iter()
         .filter(|id| {
+            let min_wait = if succeeded_since_resume.contains(id.as_str()) {
+                PEER_RESUME_FAST_INTERVAL_MS
+            } else {
+                PEER_RESUME_MIN_INTERVAL_MS
+            };
             last_resumed
                 .get(id.as_str())
-                .is_none_or(|&at| now_ms - at >= PEER_RESUME_MIN_INTERVAL_MS)
+                .is_none_or(|&at| now_ms - at >= min_wait)
         })
         .cloned()
         .collect()
@@ -611,12 +626,14 @@ async fn wait_for_other_sessions(
                     &pending_now,
                     g.peer_ok_since_limit,
                     &g.peer_last_resumed,
+                    &g.peer_succeeded_since_resume,
                     now,
                 );
                 if !list.is_empty() {
                     g.peer_ok_since_limit = 0;
                     for id in &list {
                         g.peer_last_resumed.insert(id.clone(), now);
+                        g.peer_succeeded_since_resume.remove(id.as_str());
                     }
                 }
                 list
@@ -1083,6 +1100,9 @@ pub fn start_background_watch(
                                 if !sid.starts_with("ses_probe") {
                                     let wake = {
                                         let mut g = wst_lock();
+                                        // Record productive progress so the next limit hit on a
+                                        // rotating session qualifies for the 10s fast interval.
+                                        g.peer_succeeded_since_resume.insert(sid.to_string());
                                         if !pending_is_empty()
                                             && !pending_contains(sid)
                                             && !super::engine::is_rotating()
@@ -2032,6 +2052,7 @@ mod tests {
             stopped_until_ms: 0.0,
             peer_ok_since_limit: 5,
             peer_last_resumed: [("ses_x".to_string(), 100.0)].into_iter().collect(),
+            peer_succeeded_since_resume: ["ses_x".to_string()].into_iter().collect(),
         };
         super::reset_watch_fields(&mut g);
         assert_eq!(g.last, 0.0);
@@ -2045,19 +2066,24 @@ mod tests {
         assert_eq!(g.retry_token, 0);
         assert_eq!(g.peer_ok_since_limit, 0);
         assert!(g.peer_last_resumed.is_empty());
+        assert!(g.peer_succeeded_since_resume.is_empty());
     }
 
     #[test]
     fn peer_recovery_resumes_without_compacting_or_retry_cap() {
-        use std::collections::HashMap;
-        use super::{PEER_OK_TO_RECOVER, PEER_RESUME_MIN_INTERVAL_MS, eligible_peer_resumes};
+        use std::collections::{HashMap, HashSet};
+        use super::{
+            PEER_OK_TO_RECOVER, PEER_RESUME_FAST_INTERVAL_MS, PEER_RESUME_MIN_INTERVAL_MS,
+            eligible_peer_resumes,
+        };
 
         let pending = vec!["ses_a".to_string(), "ses_b".to_string()];
         let empty: HashMap<String, f64> = HashMap::new();
-        assert!(eligible_peer_resumes(&pending, 0, &empty, 100_000.0).is_empty());
-        assert!(eligible_peer_resumes(&pending, 2, &empty, 100_000.0).is_empty());
-        assert_eq!(eligible_peer_resumes(&pending, PEER_OK_TO_RECOVER, &empty, 100_000.0), pending);
-        assert_eq!(eligible_peer_resumes(&pending, PEER_OK_TO_RECOVER + 10, &empty, 100_000.0), pending);
+        let no_ok: HashSet<String> = HashSet::new();
+        assert!(eligible_peer_resumes(&pending, 0, &empty, &no_ok, 100_000.0).is_empty());
+        assert!(eligible_peer_resumes(&pending, 2, &empty, &no_ok, 100_000.0).is_empty());
+        assert_eq!(eligible_peer_resumes(&pending, PEER_OK_TO_RECOVER, &empty, &no_ok, 100_000.0), pending);
+        assert_eq!(eligible_peer_resumes(&pending, PEER_OK_TO_RECOVER + 10, &empty, &no_ok, 100_000.0), pending);
 
         let last: HashMap<String, f64> = [("ses_a".to_string(), 100_000.0)].into_iter().collect();
         assert_eq!(
@@ -2065,6 +2091,7 @@ mod tests {
                 &pending,
                 PEER_OK_TO_RECOVER,
                 &last,
+                &no_ok,
                 100_000.0 + PEER_RESUME_MIN_INTERVAL_MS - 1.0,
             ),
             vec!["ses_b".to_string()]
@@ -2074,7 +2101,31 @@ mod tests {
                 &pending,
                 PEER_OK_TO_RECOVER,
                 &last,
+                &no_ok,
                 100_000.0 + PEER_RESUME_MIN_INTERVAL_MS,
+            ),
+            pending
+        );
+
+        // Session that succeeded since its previous peer-resume uses the 10s fast interval.
+        let ok_a: HashSet<String> = ["ses_a".to_string()].into_iter().collect();
+        assert_eq!(
+            eligible_peer_resumes(
+                &pending,
+                PEER_OK_TO_RECOVER,
+                &last,
+                &ok_a,
+                100_000.0 + PEER_RESUME_FAST_INTERVAL_MS - 1.0,
+            ),
+            vec!["ses_b".to_string()]
+        );
+        assert_eq!(
+            eligible_peer_resumes(
+                &pending,
+                PEER_OK_TO_RECOVER,
+                &last,
+                &ok_a,
+                100_000.0 + PEER_RESUME_FAST_INTERVAL_MS,
             ),
             pending
         );
@@ -2095,6 +2146,7 @@ mod tests {
             stopped_until_ms: 0.0,
             peer_ok_since_limit: 0,
             peer_last_resumed: std::collections::HashMap::new(),
+            peer_succeeded_since_resume: std::collections::HashSet::new(),
         };
         super::clear_retry_scheduled(&mut g, 6);
         assert!(g.retry_scheduled);

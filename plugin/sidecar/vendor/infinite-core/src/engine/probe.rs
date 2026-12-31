@@ -1006,6 +1006,23 @@ fn clear_barren_streak(session_id: &str) {
     }
 }
 
+fn should_compact_on_barren(
+    map: &mut HashMap<String, (String, u32)>,
+    session_id: &str,
+    retry_after_fail: bool,
+    hit_ip: &str,
+    cur_ip: &str,
+) -> bool {
+    // Do not carry a barren streak from a previous IP onto a newly rotated IP; only retry
+    // compaction immediately after an earlier compaction failed (`retry_after_fail`).
+    if !cur_ip.is_empty() && hit_ip != cur_ip {
+        map.remove(session_id);
+        return retry_after_fail;
+    }
+    let streak = advance_barren_streak(map, session_id, hit_ip);
+    retry_after_fail || streak >= BARREN_RESUMES_BEFORE_COMPACT
+}
+
 fn barren_streak_ready(
     map: &HashMap<String, (String, u32)>,
     session_id: &str,
@@ -1473,8 +1490,14 @@ async fn resume_session_inner(
             let retry_after_fail = take_compact_on_next_ip(&session_id);
             if is_barren_hit {
                 let hit_ip = hit_ip_for(&session_id);
-                let streak = record_barren_hit_on_ip(&session_id, &hit_ip);
-                retry_after_fail || streak >= BARREN_RESUMES_BEFORE_COMPACT
+                let cur_ip = current_ip_key();
+                barren_streaks()
+                    .lock()
+                    .ok()
+                    .map(|mut g| {
+                        should_compact_on_barren(&mut g, &session_id, retry_after_fail, &hit_ip, &cur_ip)
+                    })
+                    .unwrap_or(retry_after_fail)
             } else {
                 clear_barren_streak(&session_id);
                 retry_after_fail
@@ -1635,11 +1658,25 @@ pub(super) fn cli_command_impl() -> Option<Vec<String>> {
         "opencode-cli"
     };
     let mut dirs: Vec<PathBuf> = Vec::new();
-    let staged = crate::host::user_data_dir().join("cli");
-    if let Ok(entries) = std::fs::read_dir(&staged) {
-        let mut stages: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        stages.sort();
-        dirs.extend(stages.into_iter().rev());
+    let push_cli_stages = |out: &mut Vec<PathBuf>, root: PathBuf| {
+        if let Ok(entries) = std::fs::read_dir(root) {
+            let mut stages: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            stages.sort();
+            out.extend(stages.into_iter().rev());
+        }
+    };
+    push_cli_stages(&mut dirs, crate::host::user_data_dir().join("cli"));
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            dirs.push(local.join("Programs").join("ai.opencode.desktop"));
+            dirs.push(local.join("Programs").join("OpenCode Rune"));
+        }
+        if let Some(roaming) = std::env::var_os("APPDATA").map(PathBuf::from) {
+            for app in ["ai.opencode.desktop", "rune-opencode.stable", "rune-opencode"] {
+                push_cli_stages(&mut dirs, roaming.join(app).join("cli"));
+            }
+        }
     }
     dirs.extend(crate::host::resource_dirs());
     if let Some(path) = std::env::var_os("PATH") {
@@ -2134,7 +2171,10 @@ mod probe_session_tests {
     #[test]
     fn barren_streak_requires_two_hits_on_same_ip_before_compact() {
         use std::collections::HashMap;
-        use super::{BARREN_RESUMES_BEFORE_COMPACT, advance_barren_streak, barren_streak_ready};
+        use super::{
+            BARREN_RESUMES_BEFORE_COMPACT, advance_barren_streak, barren_streak_ready,
+            should_compact_on_barren,
+        };
 
         let mut map: HashMap<String, (String, u32)> = HashMap::new();
         assert_eq!(advance_barren_streak(&mut map, "s1", "1.1.1.1"), 1);
@@ -2146,6 +2186,14 @@ mod probe_session_tests {
         assert!(!barren_streak_ready(&map, "s1", "2.2.2.2"));
         assert_eq!(advance_barren_streak(&mut map, "s1", "2.2.2.2"), BARREN_RESUMES_BEFORE_COMPACT);
         assert!(barren_streak_ready(&map, "s1", "2.2.2.2"));
+
+        // Stale streak from old IP must not trigger compaction on a fresh IP unless retrying a
+        // previously failed compaction.
+        assert!(!should_compact_on_barren(&mut map, "s1", false, "2.2.2.2", "3.3.3.3"));
+        assert!(!map.contains_key("s1"));
+        assert_eq!(advance_barren_streak(&mut map, "s1", "2.2.2.2"), 1);
+        assert!(should_compact_on_barren(&mut map, "s1", true, "2.2.2.2", "3.3.3.3"));
+        assert!(!map.contains_key("s1"));
     }
 
     #[test]

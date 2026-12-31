@@ -1665,6 +1665,9 @@ pub fn is_recovering() -> bool {
 /// Clears the stored rotation status so a stale wait message cannot survive a cancel or mode
 /// switch. Leaves the recent-status history alone.
 pub fn clear_status() {
+    if let Ok(mut g) = st().lock() {
+        g.auto_note.clear();
+    }
     // An explicit Stop clears the slot through this path while `is_stopped()` is already true;
     // the clearing event must still reach the hook so no stale wait message survives.
     emit_status_event_unchecked(StatusEvent {
@@ -2070,7 +2073,8 @@ pub async fn check_ip() -> Result<Value, String> {
     }
     if let Some(ref addr) = ip {
         let (ip_changed, note) = if let Ok(mut g) = st().lock() {
-            let changed = g.known.get(&mode).map(String::as_str) != Some(addr.as_str());
+            let prev = g.known.get(&mode).map(String::as_str);
+            let changed = prev.is_some() && prev != Some(addr.as_str());
             g.known.insert(mode, addr.clone());
             (changed, g.auto_note.clone())
         } else {
@@ -2280,6 +2284,19 @@ pub(crate) async fn rotate_until_answer(max_tries: i64) -> Result<Value, String>
     rotate_until_answer_from(max_tries, 0, cancel_at).await
 }
 
+/// Returns `cli_command()` when present, or an empty argv marker when the desktop sidecar HTTP
+/// probe endpoint is live (`probe_ip_impl` only executes `command` when `sidecar_url` is unset).
+fn probe_command() -> Option<Vec<String>> {
+    if let Some(cmd) = cli_command() {
+        return Some(cmd);
+    }
+    let has_sidecar = st()
+        .lock()
+        .ok()
+        .is_some_and(|g| g.sidecar_url.as_deref().is_some_and(|s| !s.is_empty()));
+    has_sidecar.then(Vec::new)
+}
+
 /// The same hunt, with `base` carrying the addresses an earlier call in this recovery already
 /// spent. The watch loop retries a spent route every few minutes; without the base the counter
 /// restarts at 1 on every retry, so a rotation that keeps failing reads "1/?" forever.
@@ -2340,23 +2357,35 @@ pub(crate) async fn rotate_until_answer_from(
         net["mode"] = Value::String(if before.is_empty() { "WARP".into() } else { before.clone() });
         if net["rateLimited"].as_bool() == Some(true) {
             if load_saved().auto_route {
-                match cli_command() {
+                match probe_command() {
                     Some(command) => {
-                        if let Some(next) = auto_next(&command).await {
-                            if next["ok"].as_bool() == Some(true)
-                                || next["superseded"].as_bool() == Some(true)
-                                || next["stopped"].as_bool() == Some(true)
+                        match auto_next(&command).await {
+                            Some(next)
+                                if next["ok"].as_bool() == Some(true)
+                                    || next["superseded"].as_bool() == Some(true)
+                                    || next["stopped"].as_bool() == Some(true) =>
                             {
                                 return Ok(next);
+                            }
+                            _ => {
+                                let rem_s = warp_registration_blocked_remaining_ms().div_ceil(1_000);
+                                let msg = if rem_s > 0 {
+                                    let mins = rem_s.div_ceil(60).max(1);
+                                    format!(
+                                        "Cloudflare WARP registration is rate-limited (HTTP 429, ~{mins} min left) and no fallback route (Psiphon/Lantern) answered."
+                                    )
+                                } else {
+                                    "Cloudflare WARP registration is rate-limited (HTTP 429) and no fallback route (Psiphon/Lantern) answered.".into()
+                                };
+                                let _ = auto_status(msg.clone(), None, None);
+                                net["message"] = Value::String(msg);
                             }
                         }
                     }
                     None => {
-                        let _ = auto_status(
-                            "Auto: WARP registration rate-limited (HTTP 429), cannot probe fallback routes because opencode-cli was not found.".into(),
-                            None,
-                            None,
-                        );
+                        let msg = "Auto: WARP registration rate-limited (HTTP 429), cannot probe fallback routes (no opencode-cli or sidecar endpoint).".to_string();
+                        let _ = auto_status(msg.clone(), None, None);
+                        net["message"] = Value::String(msg);
                     }
                 }
             }
@@ -2364,7 +2393,7 @@ pub(crate) async fn rotate_until_answer_from(
             return Ok(net);
         }
     }
-    let Some(command) = cli_command() else {
+    let Some(command) = probe_command() else {
         net["checked"] = Value::Bool(false);
         net["mode"] = Value::String(load_saved().mode);
         return Ok(net);
@@ -2998,11 +3027,13 @@ pub fn diagnostics_logs() -> Result<Value, String> {
     let notes = if notes.is_empty() { "  (none)".into() } else { notes };
     let saved = load_saved();
     let cli_found = cli_command().is_some();
+    let probe_ready = probe_command().is_some();
     let warp_cd_s = warp_registration_blocked_remaining_ms().div_ceil(1_000);
     Ok(Value::String(format!(
-        "engine: autoRoute={} cliFound={} warpCooldownSecs={} sessionIdentityRewrite={}\nrecent status:\n{notes}\nWARP log:\n{}\nTor log:\n{}",
+        "engine: autoRoute={} cliFound={} probeReady={} warpCooldownSecs={} sessionIdentityRewrite={}\nrecent status:\n{notes}\nWARP log:\n{}\nTor log:\n{}",
         saved.auto_route,
         cli_found,
+        probe_ready,
         warp_cd_s,
         saved.session_identity_rewrite,
         tail(warp::log_path()),

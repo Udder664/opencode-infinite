@@ -21,7 +21,7 @@ import {
 
 // Installed plugin version. Mirrors plugin/package.json "version" and gui/update.js VERSION;
 // bump all three together when publishing a release.
-export const VERSION = "1.0.0"
+export const VERSION = "1.1.0"
 
 const PROJECT_ID = "88367491"
 export const MANIFEST_URL =
