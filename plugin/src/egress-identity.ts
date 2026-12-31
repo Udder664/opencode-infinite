@@ -73,11 +73,18 @@ export function rememberTracked(set: Set<string>, value: string): void {
  */
 export const LIMITS_BEFORE_GEN_BUMP = 2
 export const OK_TO_RECOVER_THRESHOLD = 3
+/**
+ * While a session is in `oneShotLock` mode, proactively advance its generation after each clean
+ * `2xx` response to avoid guaranteed 1-shot `429` retries, skipping one advance every N turns to
+ * probe whether the gateway lifted the lock.
+ */
+export const PROACTIVE_ROTATE_CHECK_EVERY = 12
 
 export type SessionLimitState = {
   limitEpoch: string
   limitStreak: number
   okSinceBump: number
+  proactiveBumps: number
   sawBump: boolean
   oneShotLock: boolean
 }
@@ -95,6 +102,7 @@ function getOrCreateLimitState(
       existing.limitEpoch = ipEpoch
       existing.limitStreak = 0
       existing.okSinceBump = 0
+      existing.proactiveBumps = 0
     }
     return existing
   }
@@ -102,6 +110,7 @@ function getOrCreateLimitState(
     limitEpoch: ipEpoch,
     limitStreak: 0,
     okSinceBump: 0,
+    proactiveBumps: 0,
     sawBump: false,
     oneShotLock: false,
   }
@@ -113,20 +122,32 @@ function getOrCreateLimitState(
   return created
 }
 
-/** Records a clean `2xx` response for `sessionKey`, resetting limit streak and recovering from 1-shot mode. */
-export function recordOkResponse(states: Map<string, SessionLimitState>, sessionKey: string, ipEpoch = ""): void {
+/**
+ * Records a clean `2xx` response for `sessionKey`, resetting limit streak, recovering from 1-shot
+ * mode after `OK_TO_RECOVER_THRESHOLD` unrotated clean responses, and returning `true` when
+ * generation should advance proactively before the next request.
+ */
+export function recordOkResponse(states: Map<string, SessionLimitState>, sessionKey: string, ipEpoch = ""): boolean {
   const st = states.get(sessionKey)
-  if (!st) return
+  if (!st) return false
   if (st.limitEpoch !== ipEpoch) {
     st.limitEpoch = ipEpoch
     st.limitStreak = 0
     st.okSinceBump = 0
+    st.proactiveBumps = 0
   }
   st.limitStreak = 0
+  if (st.oneShotLock && st.proactiveBumps < PROACTIVE_ROTATE_CHECK_EVERY) {
+    st.proactiveBumps += 1
+    st.okSinceBump = 0
+    return true
+  }
   st.okSinceBump += 1
   if (st.oneShotLock && st.okSinceBump >= OK_TO_RECOVER_THRESHOLD) {
     st.oneShotLock = false
+    st.proactiveBumps = 0
   }
+  return false
 }
 
 /** Records a limit response for `sessionKey` and returns whether generation should rotate now. */
@@ -140,6 +161,7 @@ export function recordLimitStreak(states: Map<string, SessionLimitState>, sessio
   if (st.limitStreak >= threshold) {
     st.limitStreak = 0
     st.okSinceBump = 0
+    st.proactiveBumps = 0
     st.sawBump = true
     return true
   }
@@ -722,13 +744,10 @@ export async function setupEgressIdentity(
   await ctx.session.hook("http.response", async (event) => {
     if (!identityEnabled() || !appliesTo(event) || !event.sessionID) return
     const ipEpoch = readIpEpoch()
-    if (event.response.ok) {
-      recordOkResponse(limitStates, event.sessionID, ipEpoch)
-      return
-    }
-    const matched = await isLimitResponse(event.response)
-    if (!matched) return
-    if (!recordLimitStreak(limitStates, event.sessionID, ipEpoch)) return
+    const shouldBump = event.response.ok
+      ? recordOkResponse(limitStates, event.sessionID, ipEpoch)
+      : (await isLimitResponse(event.response)) && recordLimitStreak(limitStates, event.sessionID, ipEpoch)
+    if (!shouldBump) return
     await bumpGeneration(storage, generations, event.sessionID)
     const affinity = affinityBySession.get(event.sessionID)
     if (affinity && affinity !== event.sessionID) {

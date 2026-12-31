@@ -2022,6 +2022,21 @@ pub fn shutdown_children() -> Result<Value, String> {
 /// Port of `checkIp` (`infinite.ts:1201`).
 pub async fn check_ip() -> Result<Value, String> {
     let mode = load_saved().mode;
+    if should_skip_check_ip_reconnect(auto_blocked(), load_saved().fail_closed) {
+        let note = status_note();
+        let message = if note.is_empty() {
+            "Auto: no route is working. Fail-closed keeps traffic blocked until a route answers."
+                .into()
+        } else {
+            note
+        };
+        return Ok(serde_json::json!({
+            "ok": false,
+            "blocked": true,
+            "ip": "",
+            "message": message,
+        }));
+    }
     if mode == "TOR" {
         let _ = start_tor().await;
     }
@@ -2276,6 +2291,29 @@ fn route_is_spent(fails: i64, limit_streak: i64, auto_route: bool) -> bool {
     auto_route && (fails >= 2 || limit_streak >= probe::limit_streak_max(auto_route))
 }
 
+/// Under Auto, stop rotating WARP early once the same limited exit IPs keep coming back so
+/// fallback routes run before Cloudflare's registration HTTP 429 cooldown locks WARP out.
+fn should_cut_repeated_warp_limit(mode: &str, auto_route: bool, repeated_limit_hits: u32) -> bool {
+    auto_route && mode == "WARP" && repeated_limit_hits >= 2
+}
+
+/// While Auto exhausted every route under fail-closed, `check_ip` must not silently reconnect the
+/// saved route and clear `auto_blocked`.
+fn should_skip_check_ip_reconnect(blocked: bool, fail_closed: bool) -> bool {
+    blocked && fail_closed
+}
+
+/// Number of exits to probe on a fallback route before Auto gives up on it.
+const AUTO_FALLBACK_ROTATE_TRIES: usize = 3;
+
+fn fallback_probe_attempts(mode: &str) -> usize {
+    if mode == "PSIPHON" {
+        AUTO_FALLBACK_ROTATE_TRIES
+    } else {
+        1
+    }
+}
+
 /// Rotates until the free model really answers on the new address. This is what makes "the limit
 /// is back" true instead of hopeful: an address that answers "limit" is spent, so the next one is
 /// tried, up to `max_tries` addresses. With nothing connected it connects WARP first.
@@ -2379,6 +2417,9 @@ pub(crate) async fn rotate_until_answer_from(
                                 };
                                 let _ = auto_status(msg.clone(), None, None);
                                 net["message"] = Value::String(msg);
+                                if auto_blocked() {
+                                    net["blocked"] = Value::Bool(true);
+                                }
                             }
                         }
                     }
@@ -2422,6 +2463,13 @@ pub(crate) async fn rotate_until_answer_from(
     // A route that keeps answering "limit" on fresh exits is spent, not unlucky. Under Auto it
     // hands over to the next route instead of spending every attempt on the same one.
     let mut limit_streak = i64::from(state == "limit");
+    let mut limited_ips: HashSet<String> = HashSet::new();
+    let mut repeated_limit_hits: u32 = 0;
+    if state == "limit"
+        && let Some(ip) = net["ip"].as_str().filter(|s| !s.is_empty())
+    {
+        limited_ips.insert(ip.to_string());
+    }
     // Every attempt the person set is used: a rotation that fails or an address that cannot be
     // tested is one spent attempt, not the end of the search.
     while state != "ok" && (load_saved().rotate_forever || tries < last_try) {
@@ -2509,6 +2557,9 @@ pub(crate) async fn rotate_until_answer_from(
                 }
                 net["mode"] = Value::String(load_saved().mode);
                 net["tries"] = Value::from(tries as u64);
+                if auto_blocked() {
+                    net["blocked"] = Value::Bool(true);
+                }
                 return Ok(net);
             }
             fails += 1;
@@ -2540,6 +2591,25 @@ pub(crate) async fn rotate_until_answer_from(
             fails = 0;
         }
         limit_streak = if state == "limit" { limit_streak + 1 } else { 0 };
+        if state == "limit"
+            && let Some(ip) = net["ip"].as_str().filter(|s| !s.is_empty())
+            && !limited_ips.insert(ip.to_string())
+        {
+            repeated_limit_hits = repeated_limit_hits.saturating_add(1);
+        }
+        let cur_mode = load_saved().mode;
+        if should_cut_repeated_warp_limit(&cur_mode, load_saved().auto_route, repeated_limit_hits) {
+            emit_rotate_progress(
+                tries,
+                budget,
+                load_saved().rotate_forever,
+                format!(
+                    "Auto: WARP kept repeating limited exit IPs ({repeated_limit_hits} repeats); trying fallback routes…"
+                ),
+                net["ip"].as_str().map(ToOwned::to_owned),
+            );
+            break;
+        }
     }
     if rotation_cancelled(cancel_at) {
         return Ok(stopped_value(load_saved().mode));
@@ -2591,6 +2661,9 @@ pub(crate) async fn rotate_until_answer_from(
         // A rotation that was never proven to answer must not look like success: callers use
         // `ok` to decide whether it is safe to wake a chat on this exit.
         net["limited"] = Value::Bool(state == "limit" || net["limited"].as_bool() == Some(true));
+        if auto_blocked() {
+            net["blocked"] = Value::Bool(true);
+        }
     }
     net["mode"] = Value::String(load_saved().mode);
     Ok(net)
@@ -2824,19 +2897,84 @@ pub(super) async fn auto_next(command: &[String]) -> Option<Value> {
             );
             continue;
         }
-        let state = probe_state(command.to_vec(), None).await;
-        if state == "ok" {
-            if stop_changed(stop_gen) {
+        let mut current_v = v;
+        let max_tries = fallback_probe_attempts(mode);
+        for attempt in 1..=max_tries {
+            if cut_after(start) {
+                return Some(superseded());
+            }
+            if stop_changed(stop_gen) || is_stopped() {
                 return Some(stopped_value(load_saved().mode));
             }
-            set_auto_blocked(false);
-            return Some(remember_result(v));
+            let state = probe_state(command.to_vec(), None).await;
+            if state == "stopped" || stop_changed(stop_gen) || is_stopped() {
+                return Some(stopped_value(load_saved().mode));
+            }
+            if cut_after(start) {
+                return Some(superseded());
+            }
+            if state == "ok" {
+                set_auto_blocked(false);
+                return Some(remember_result(current_v));
+            }
+            if attempt >= max_tries {
+                let msg = if max_tries == 1 {
+                    format!("Auto: fallback {label} connected but probe returned '{state}'")
+                } else {
+                    format!("Auto: fallback {label} probe returned '{state}' on exit {attempt}/{max_tries}")
+                };
+                let _ = auto_status(msg, None, None);
+                break;
+            }
+            let _ = auto_status(
+                format!("Auto: fallback {label} exit {attempt}/{max_tries} returned '{state}', rotating…"),
+                None,
+                None,
+            );
+            let rotated = {
+                let _guard = switch_lock().lock().await;
+                if cut_after(start) {
+                    return Some(superseded());
+                }
+                if stop_changed(stop_gen) || is_stopped() {
+                    return Some(stopped_value(load_saved().mode));
+                }
+                let res = match rotate_cancellable((*mode).into(), None).await {
+                    Ok(r) => remember_result(r),
+                    Err(e) => {
+                        let _ = auto_status(
+                            format!("Auto: fallback {label} rotation failed ({e})"),
+                            None,
+                            None,
+                        );
+                        break;
+                    }
+                };
+                if honour_cut(start, mode).await {
+                    return Some(superseded());
+                }
+                if stop_changed(stop_gen) || is_stopped() {
+                    return Some(stopped_value(load_saved().mode));
+                }
+                res
+            };
+            if rotated["stopped"].as_bool() == Some(true) || stop_changed(stop_gen) || is_stopped() {
+                return Some(stopped_value(load_saved().mode));
+            }
+            if rotated["ok"].as_bool() != Some(true) {
+                let reason = rotated["message"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("did not rotate");
+                let _ = auto_status(
+                    format!("Auto: fallback {label} rotation stopped ({reason})"),
+                    None,
+                    None,
+                );
+                break;
+            }
+            current_v = rotated;
         }
-        let _ = auto_status(
-            format!("Auto: fallback {label} connected but probe returned '{state}'"),
-            None,
-            None,
-        );
     }
     if cut_after(start) {
         return Some(superseded());
@@ -3446,6 +3584,27 @@ mod tests {
         // A route picked by hand has nowhere to move on to: it keeps the attempts it was given.
         assert!(!super::route_is_spent(0, 5, false));
         assert!(!super::route_is_spent(9, 9, false));
+    }
+
+    #[test]
+    fn auto_warp_cuts_early_on_repeated_limited_exits() {
+        assert!(!super::should_cut_repeated_warp_limit("WARP", true, 0));
+        assert!(!super::should_cut_repeated_warp_limit("WARP", true, 1));
+        assert!(super::should_cut_repeated_warp_limit("WARP", true, 2));
+        assert!(super::should_cut_repeated_warp_limit("WARP", true, 4));
+        assert!(!super::should_cut_repeated_warp_limit("WARP", false, 5));
+        assert!(!super::should_cut_repeated_warp_limit("PSIPHON", true, 5));
+    }
+
+    #[test]
+    fn auto_fallback_and_fail_closed_check_ip_behave_as_expected() {
+        assert_eq!(super::fallback_probe_attempts("PSIPHON"), 3);
+        assert_eq!(super::fallback_probe_attempts("LANTERN"), 1);
+        assert_eq!(super::fallback_probe_attempts("WARP"), 1);
+        assert!(super::should_skip_check_ip_reconnect(true, true));
+        assert!(!super::should_skip_check_ip_reconnect(true, false));
+        assert!(!super::should_skip_check_ip_reconnect(false, true));
+        assert!(!super::should_skip_check_ip_reconnect(false, false));
     }
 
     #[test]

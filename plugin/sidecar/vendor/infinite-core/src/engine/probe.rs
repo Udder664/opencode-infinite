@@ -51,6 +51,154 @@ pub(super) fn mode_label(m: &str) -> &str {
 /// so a test session never outlives the check it was made for.
 const PROBE_TITLE: &str = "IP probe";
 const PROBE_ID_PREFIX: &str = "ses_probe";
+/// Multi-turn warmup turns executed inside the `IP probe` session after `pong` passes so a cold
+/// exit IP unlocks the gateway's `~148KB` single-payload gate before real sessions resume.
+const WARM_TURN_CHARS: usize = 120_000;
+const WARM_UNITS: [&str; 3] = [
+    "alpha beta gamma delta ",
+    "one two three four ",
+    "five six seven eight ",
+];
+const WARM_TURN_TIMEOUT: Duration = Duration::from_secs(25);
+
+fn warm_ip_enabled_from(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off")
+    )
+}
+
+fn warm_ip_enabled() -> bool {
+    warm_ip_enabled_from(std::env::var("OPENCODE_INFINITE_WARM_IP").ok().as_deref())
+}
+
+fn build_warm_prompt(unit: &str, n_chars: usize) -> String {
+    let unit = if unit.is_empty() { "alpha " } else { unit };
+    let mut out = String::with_capacity(n_chars + 24);
+    while out.len() < n_chars {
+        let rem = n_chars - out.len();
+        if rem >= unit.len() {
+            out.push_str(unit);
+        } else {
+            out.push_str(&unit[..rem]);
+        }
+    }
+    out.push_str("\nReply with exactly: ok");
+    out
+}
+
+async fn warm_ip_session(
+    client: &reqwest::Client,
+    base: &str,
+    enc_id: &str,
+    auth: &Option<String>,
+    stop_gen: u64,
+    cancel_at: Option<u64>,
+) -> String {
+    for (idx, unit) in WARM_UNITS.iter().enumerate() {
+        if cancellable_sleep(Duration::from_millis(200), cancel_at).await
+            || super::stop_changed(stop_gen)
+        {
+            return "stopped".to_string();
+        }
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut snap_req = client.get(format!("{base}/api/session/{enc_id}/message?limit=20&order=desc"));
+        if let Some(a) = auth {
+            snap_req = snap_req.header("Authorization", a);
+        }
+        if let Ok(resp) = snap_req.send().await
+            && resp.status().is_success()
+            && let Ok(body) = resp.json::<Value>().await
+            && let Some(list) = body["data"].as_array()
+        {
+            for item in list {
+                if let Some(mid) = item["id"].as_str() {
+                    seen.insert(mid.to_string());
+                }
+            }
+        }
+        let prompt = build_warm_prompt(unit, WARM_TURN_CHARS);
+        let mut sent_req = client
+            .post(format!("{base}/api/session/{enc_id}/prompt"))
+            .json(&serde_json::json!({ "text": prompt }));
+        if let Some(a) = auth {
+            sent_req = sent_req.header("Authorization", a);
+        }
+        let Ok(sent_res) = sent_req.send().await else {
+            eprintln!("[infinite] warm turn {} send failed; proceeding", idx + 1);
+            return "ok".to_string();
+        };
+        if !sent_res.status().is_success() {
+            eprintln!(
+                "[infinite] warm turn {} HTTP {}; proceeding",
+                idx + 1,
+                sent_res.status().as_u16()
+            );
+            return "ok".to_string();
+        }
+        let turn_deadline = tokio::time::Instant::now() + WARM_TURN_TIMEOUT;
+        let mut turn_done = false;
+        while tokio::time::Instant::now() < turn_deadline {
+            if cancellable_sleep(Duration::from_millis(450), cancel_at).await
+                || super::stop_changed(stop_gen)
+            {
+                return "stopped".to_string();
+            }
+            let mut msg_req = client.get(format!("{base}/api/session/{enc_id}/message?limit=20&order=desc"));
+            if let Some(a) = auth {
+                msg_req = msg_req.header("Authorization", a);
+            }
+            let Ok(msg_res) = msg_req.send().await else {
+                continue;
+            };
+            if is_cancelled(cancel_at) || super::stop_changed(stop_gen) {
+                return "stopped".to_string();
+            }
+            if !msg_res.status().is_success() {
+                continue;
+            }
+            let body: Value = msg_res.json().await.unwrap_or(Value::Null);
+            let Some(list) = body["data"].as_array() else {
+                continue;
+            };
+            for item in list {
+                let Some(mid) = item["id"].as_str() else {
+                    continue;
+                };
+                if seen.contains(mid) {
+                    continue;
+                }
+                if let Some(e) = item.get("error").filter(|v| v.is_object()) {
+                    let t = e["type"].as_str().unwrap_or("");
+                    let msg = e["message"].as_str().unwrap_or("");
+                    if t.contains("free-limit") || is_probe_limit(msg) {
+                        eprintln!("[infinite] warm turn {} hit free-limit", idx + 1);
+                        return "limit".to_string();
+                    }
+                    if t.contains("transport") || is_transport_retry(msg) {
+                        eprintln!("[infinite] warm turn {} hit transport error", idx + 1);
+                        return "retry".to_string();
+                    }
+                    eprintln!("[infinite] warm turn {} error ({t}); proceeding", idx + 1);
+                    return "ok".to_string();
+                }
+                if item["finish"].is_string() {
+                    turn_done = true;
+                    break;
+                }
+            }
+            if turn_done {
+                break;
+            }
+        }
+        if !turn_done {
+            eprintln!("[infinite] warm turn {} timed out; proceeding", idx + 1);
+            return "ok".to_string();
+        }
+    }
+    eprintln!("[infinite] warmed IP with 3x120KB multi-turn probe");
+    "ok".to_string()
+}
 
 fn is_probe_session(id: &str, title: Option<&str>) -> bool {
     id.starts_with(PROBE_ID_PREFIX) || title == Some(PROBE_TITLE)
@@ -241,6 +389,9 @@ pub(super) async fn probe_ip_impl(
                 }
             }
             if text_parts.join(" ").to_ascii_lowercase().contains("pong") {
+                if warm_ip_enabled() {
+                    return warm_ip_session(&client, &base, &enc_id, &auth, stop_gen, cancel_at).await;
+                }
                 return "ok".to_string();
             }
         }
@@ -2214,5 +2365,22 @@ mod probe_session_tests {
             json!({ "id": "m1", "type": "assistant" }),
         ];
         assert_eq!(find_failed_compaction_id(&ok, Some("m1")), None);
+    }
+
+    #[test]
+    fn warm_prompt_and_env_toggle_behave_as_expected() {
+        use super::{WARM_TURN_CHARS, build_warm_prompt, warm_ip_enabled_from};
+
+        let p = build_warm_prompt("alpha beta ", WARM_TURN_CHARS);
+        assert_eq!(p.len(), WARM_TURN_CHARS + "\nReply with exactly: ok".len());
+        assert!(p.starts_with("alpha beta "));
+        assert!(p.ends_with("\nReply with exactly: ok"));
+
+        assert!(warm_ip_enabled_from(None));
+        assert!(warm_ip_enabled_from(Some("1")));
+        assert!(warm_ip_enabled_from(Some("true")));
+        assert!(!warm_ip_enabled_from(Some("0")));
+        assert!(!warm_ip_enabled_from(Some("false")));
+        assert!(!warm_ip_enabled_from(Some(" OFF ")));
     }
 }
