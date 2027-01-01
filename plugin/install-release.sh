@@ -19,6 +19,7 @@
 # Usage:
 #   bash install-release.sh [--version X.Y.Z] [--dir PATH] [--run] [--smoke] [--skip-register]
 #                            [--skip-opencode] [--update-helpers] [--archive FILE] [--checksum FILE]
+#   bash install-release.sh --uninstall [--purge]
 #
 # Environment:
 #   OPENCODE_INFINITE_REPO=owner/repo   GitHub repository (default Udder664/opencode-infinite)
@@ -36,6 +37,8 @@ smoke=0
 skipRegister=0
 skipOpenCode=0
 updateHelpers=0
+uninstall=0
+purge=0
 
 usage() {
   cat <<'EOF'
@@ -47,6 +50,11 @@ This plugin fork is maintained by Udder664 with AI assistance (OpenCode coding a
 Usage:
   bash install-release.sh [--version X.Y.Z] [--dir PATH] [--run] [--smoke] [--skip-register]
                           [--skip-opencode] [--update-helpers] [--archive FILE] [--checksum FILE]
+  bash install-release.sh --uninstall [--purge]
+
+With --uninstall, stops the sidecar, removes the plugin entry from opencode.json and deletes
+--dir (default ~/.local/share/opencode-infinite-plugin). --purge also removes plugin state and
+AGENTS.md data.
 
 Environment:
   OPENCODE_INFINITE_REPO=owner/repo   GitHub repository (default Udder664/opencode-infinite)
@@ -82,6 +90,8 @@ while [ "$#" -gt 0 ]; do
     --skip-register) skipRegister=1; shift ;;
     --skip-opencode) skipOpenCode=1; shift ;;
     --update-helpers) updateHelpers=1; shift ;;
+    --uninstall) uninstall=1; shift ;;
+    --purge) purge=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $1 (try --help)" >&2; exit 2 ;;
   esac
@@ -90,6 +100,142 @@ done
 step() { printf '\033[36m==> %s\033[0m\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+if [ "$purge" = 1 ] && [ "$uninstall" = 0 ]; then
+  die '--purge needs --uninstall'
+fi
+
+if [ "$uninstall" = 1 ]; then
+  command -v python3 >/dev/null 2>&1 || die 'missing required command: python3'
+  configFile="${OPENCODE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/opencode/opencode.json}"
+  stateDir="${INFINITE_STATE_DIR:-${HOME}/.config/opencode-infinite-plugin}"
+  opencodeDataDir="${XDG_DATA_HOME:-$HOME/.local/share}/opencode"
+  purged=0
+
+  python3 - <<'PY'
+import os, signal, time
+
+pids = []
+try:
+    entries = os.listdir("/proc")
+except OSError:
+    entries = []
+for entry in entries:
+    if not entry.isdigit():
+        continue
+    pid = int(entry)
+    if pid == os.getpid():
+        continue
+    try:
+        exe = os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        continue
+    if exe.endswith(" (deleted)"):
+        exe = exe[:-10]
+    if os.path.basename(exe) == "infinite-sidecar":
+        pids.append(pid)
+
+for pid in pids:
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+deadline = time.time() + 3
+alive = list(pids)
+while alive and time.time() < deadline:
+    time.sleep(0.1)
+    alive = [pid for pid in alive if os.path.exists(f"/proc/{pid}")]
+for pid in alive:
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+if pids:
+    print("==> Stopped running sidecar (pid: %s)" % " ".join(str(pid) for pid in pids))
+PY
+
+  CONFIG_FILE="$configFile" INSTALL_ROOT="$installDir" python3 - <<'PY'
+import json, os, shutil, sys
+
+config = os.environ["CONFIG_FILE"]
+install_real = os.path.realpath(os.environ["INSTALL_ROOT"].rstrip("/"))
+
+if not os.path.exists(config):
+    print(f"==> No OpenCode config found: {config}")
+    sys.exit(0)
+try:
+    with open(config, encoding="utf-8") as f:
+        cfg = json.load(f)
+except Exception as e:
+    sys.exit(f"cannot parse {config}: {e}")
+if not isinstance(cfg, dict):
+    sys.exit(f"{config} is not a JSON object")
+plugins = cfg.get("plugins") or []
+if not isinstance(plugins, list):
+    sys.exit(f"{config}: 'plugins' is not a list")
+
+def is_this_plugin(p):
+    if not isinstance(p, str) or not p:
+        return False
+    path = os.path.realpath(p)
+    if path == install_real or path.startswith(install_real + os.sep):
+        return True
+    try:
+        with open(os.path.join(p, "package.json"), encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return False
+    return isinstance(data, dict) and data.get("name") == "opencode-infinite-plugin"
+
+kept = [p for p in plugins if not is_this_plugin(p)]
+if len(kept) == len(plugins):
+    print(f"==> Plugin not registered in {config}")
+    sys.exit(0)
+
+backup = config + ".bak-opencode-infinite-uninstall"
+if not os.path.exists(backup):
+    shutil.copy2(config, backup)
+cfg["plugins"] = kept
+with open(config, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, ensure_ascii=False, separators=(",", ":"))
+    f.write("\n")
+print(f"==> Removed plugin entry from {config} (backup: {backup})")
+PY
+
+  if [ -n "$installDir" ] && [ "$installDir" != "/" ] && [ "$installDir" != "$HOME" ] && [ -e "$installDir" ]; then
+    rm -rf -- "$installDir"
+    step "Removed installed plugin folder: $installDir"
+  else
+    warn "installed plugin folder not found: $installDir"
+  fi
+
+  if [ "$purge" = 1 ]; then
+    if [ -n "$stateDir" ] && [ "$stateDir" != "/" ] && [ "$stateDir" != "$HOME" ] && [ -e "$stateDir" ]; then
+      rm -rf -- "$stateDir"
+      purged=1
+      step "Removed plugin state: $stateDir"
+    fi
+    if [ -n "$opencodeDataDir" ] && [ "$opencodeDataDir" != "/" ] && [ "$opencodeDataDir" != "$HOME" ] && [ -e "$opencodeDataDir/agents-md.json" ]; then
+      rm -f -- "$opencodeDataDir/agents-md.json"
+      purged=1
+    fi
+    if [ -n "$opencodeDataDir" ] && [ "$opencodeDataDir" != "/" ] && [ "$opencodeDataDir" != "$HOME" ] && [ -e "$opencodeDataDir/agents-md" ]; then
+      rm -rf -- "$opencodeDataDir/agents-md"
+      purged=1
+    fi
+    if [ "$purged" = 1 ]; then
+      step "Removed state and Auto JB AGENTS.md data"
+    else
+      warn "no state or AGENTS.md data to remove"
+    fi
+  else
+    step "Kept settings and AGENTS.md data (use --purge to remove them too)"
+  fi
+
+  echo
+  echo 'OpenCode Infinite plugin uninstalled. Restart OpenCode to unload it.'
+  exit 0
+fi
 
 os="$(uname -s)"
 arch_raw="$(uname -m)"

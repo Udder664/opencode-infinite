@@ -16,9 +16,13 @@
 #      -> Tor -> Lantern, 20 attempts, rotate until it works, auto-resume goal),
 #   6. adds this plugin folder to the global opencode.json without touching any other setting,
 #   7. with --run, starts `opencode`; with --smoke, checks the local sidecar control API first.
+#   8. with --uninstall, stops the sidecar, removes the plugin entry from opencode.json and
+#      deletes the installed plugin folder; --purge also removes state and AGENTS.md data.
+#      The source folder that holds this script is never deleted.
 #
 # Usage:
 #   bash plugin/install.sh [--run] [--smoke] [--skip-build] [--skip-register] [--update-helpers]
+#   bash plugin/install.sh --uninstall [--purge]
 set -euo pipefail
 
 pluginDir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -30,6 +34,8 @@ smoke=0
 skipBuild=0
 skipRegister=0
 updateHelpers=0
+uninstall=0
+purge=0
 
 usage() {
   awk 'NR > 1 { if ($0 == "set -euo pipefail") exit; sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"
@@ -42,6 +48,8 @@ for arg in "$@"; do
     --skip-build) skipBuild=1 ;;
     --skip-register) skipRegister=1 ;;
     --update-helpers) updateHelpers=1 ;;
+    --uninstall) uninstall=1 ;;
+    --purge) purge=1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $arg (try --help)" >&2; exit 2 ;;
   esac
@@ -51,10 +59,9 @@ step() { printf '\033[36m==> %s\033[0m\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
-for cmd in curl tar python3; do
-  command -v "$cmd" >/dev/null 2>&1 || die "missing required command: $cmd"
-done
-command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 || die 'missing required command: sha256sum or shasum'
+if [ "$purge" = 1 ] && [ "$uninstall" = 0 ]; then
+  die '--purge needs --uninstall'
+fi
 
 os="$(uname -s)"
 case "$os" in
@@ -139,6 +146,115 @@ PY
     step "Stopped running sidecar (pid: $stopped); the next OpenCode start will load the installed build"
   fi
 }
+
+# Removes the plugin registration from opencode.json without touching other settings,
+# providers or plugins. A copy of opencode.json is saved once as
+# opencode.json.bak-opencode-infinite-uninstall.
+unregisterPlugin() {
+  CONFIG_FILE="$config" PLUGIN_PATH="$pluginDir" \
+    INSTALL_ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/opencode-infinite-plugin" python3 - <<'PY'
+import json, os, shutil, sys
+
+config = os.environ["CONFIG_FILE"]
+script_real = os.path.realpath(os.environ["PLUGIN_PATH"].rstrip("/"))
+install_real = os.path.realpath(os.environ["INSTALL_ROOT"].rstrip("/"))
+
+if not os.path.exists(config):
+    print(f"==> No OpenCode config found: {config}")
+    sys.exit(0)
+try:
+    with open(config, encoding="utf-8") as f:
+        cfg = json.load(f)
+except Exception as e:
+    sys.exit(f"cannot parse {config}: {e}")
+if not isinstance(cfg, dict):
+    sys.exit(f"{config} is not a JSON object")
+plugins = cfg.get("plugins") or []
+if not isinstance(plugins, list):
+    sys.exit(f"{config}: 'plugins' is not a list")
+
+def is_this_plugin(p):
+    if not isinstance(p, str) or not p:
+        return False
+    path = os.path.realpath(p)
+    if path == script_real or path == install_real or path.startswith(install_real + os.sep):
+        return True
+    try:
+        with open(os.path.join(p, "package.json"), encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return False
+    return isinstance(data, dict) and data.get("name") == "opencode-infinite-plugin"
+
+kept = [p for p in plugins if not is_this_plugin(p)]
+if len(kept) == len(plugins):
+    print(f"==> Plugin not registered in {config}")
+    sys.exit(0)
+
+backup = config + ".bak-opencode-infinite-uninstall"
+if not os.path.exists(backup):
+    shutil.copy2(config, backup)
+cfg["plugins"] = kept
+with open(config, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, ensure_ascii=False, separators=(",", ":"))
+    f.write("\n")
+print(f"==> Removed plugin entry from {config} (backup: {backup})")
+PY
+}
+
+uninstallPlugin() {
+  local installRoot="${XDG_DATA_HOME:-$HOME/.local/share}/opencode-infinite-plugin"
+  local stateDir="${INFINITE_STATE_DIR:-${HOME}/.config/opencode-infinite-plugin}"
+  local opencodeDataDir="${XDG_DATA_HOME:-$HOME/.local/share}/opencode"
+  local purged=0
+
+  command -v python3 >/dev/null 2>&1 || die "python3 is required to edit $config"
+
+  stopRunningSidecar
+  unregisterPlugin
+
+  if [ -n "$installRoot" ] && [ "$installRoot" != "/" ] && [ "$installRoot" != "$HOME" ] && [ -e "$installRoot" ]; then
+    rm -rf -- "$installRoot"
+    step "Removed installed plugin folder: $installRoot"
+  else
+    warn "installed plugin folder not found: $installRoot"
+  fi
+
+  if [ "$purge" = 1 ]; then
+    if [ -n "$stateDir" ] && [ "$stateDir" != "/" ] && [ "$stateDir" != "$HOME" ] && [ -e "$stateDir" ]; then
+      rm -rf -- "$stateDir"
+      purged=1
+      step "Removed plugin state: $stateDir"
+    fi
+    if [ -n "$opencodeDataDir" ] && [ "$opencodeDataDir" != "/" ] && [ "$opencodeDataDir" != "$HOME" ] && [ -e "$opencodeDataDir/agents-md.json" ]; then
+      rm -f -- "$opencodeDataDir/agents-md.json"
+      purged=1
+    fi
+    if [ -n "$opencodeDataDir" ] && [ "$opencodeDataDir" != "/" ] && [ "$opencodeDataDir" != "$HOME" ] && [ -e "$opencodeDataDir/agents-md" ]; then
+      rm -rf -- "$opencodeDataDir/agents-md"
+      purged=1
+    fi
+    if [ "$purged" = 1 ]; then
+      step "Removed state and Auto JB AGENTS.md data"
+    else
+      warn "no state or AGENTS.md data to remove"
+    fi
+  else
+    step "Kept settings and AGENTS.md data (use --purge to remove them too)"
+  fi
+
+  if [ "$pluginDir" != "$installRoot/plugin" ]; then
+    echo "Source folder not touched: $pluginDir"
+  fi
+
+  echo
+  echo 'OpenCode Infinite plugin uninstalled. Restart OpenCode to unload it.'
+}
+
+if [ "$uninstall" = 1 ]; then
+  uninstallPlugin
+  exit 0
+fi
 
 arch() {
   case "$(uname -m)" in
@@ -597,6 +713,11 @@ print("sidecar: mode=%s active=%s ip=%s controlProtocol=%s routes(warp=%s, tor=%
     routes.get("tor"), routes.get("psiphon"), (t.get("allTime") or {}).get("total"), o.get("auto"), o.get("attempts")))
 PY
 }
+
+for cmd in curl tar python3; do
+  command -v "$cmd" >/dev/null 2>&1 || die "missing required command: $cmd"
+done
+command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 || die 'missing required command: sha256sum or shasum'
 
 installSidecar
 installNativeAddon

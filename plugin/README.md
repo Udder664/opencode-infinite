@@ -166,9 +166,25 @@ then runs `plugin/install.sh --skip-build`, which:
   registration of this plugin instead of duplicating it.
 
 Options: `--version X.Y.Z`, `--dir PATH`, `--run`, `--smoke`, `--skip-register`,
-`--skip-opencode`, `--update-helpers`. `install-release.sh` also accepts `--archive FILE`
-(`--checksum FILE` optional) to install a local build. Set `OPENCODE_INFINITE_REPO=owner/repo` for a
-fork, and `GITHUB_TOKEN` or `GH_TOKEN` when the repository or its release assets are private.
+`--skip-opencode`, `--update-helpers`, `--uninstall`, `--purge`. `install-release.sh` also accepts
+`--archive FILE` (`--checksum FILE` optional) to install a local build. Set
+`OPENCODE_INFINITE_REPO=owner/repo` for a fork, and `GITHUB_TOKEN` or `GH_TOKEN` when the repository
+or its release assets are private.
+
+Uninstall (Linux / macOS):
+
+```bash
+bash ~/.local/share/opencode-infinite-plugin/plugin/install.sh --uninstall
+# or from a clone: bash plugin/install.sh --uninstall
+```
+
+`--uninstall` stops the running sidecar, removes the plugin entry from
+`~/.config/opencode/opencode.json` (backup: `opencode.json.bak-opencode-infinite-uninstall`) and
+deletes the installed plugin folder. State (`~/.config/opencode-infinite-plugin`) and Auto JB
+AGENTS.md data (`~/.local/share/opencode/agents-md`) are kept; add `--purge` to remove them too.
+`install-release.sh --uninstall [--purge]` does the same and respects `--dir`. OpenCode itself, its
+config providers and other plugins, existing backups and the source folder are not touched.
+Restart OpenCode afterwards.
 
 ### From a release (macOS, builds the sidecar with Cargo)
 
