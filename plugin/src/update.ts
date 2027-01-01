@@ -21,7 +21,7 @@ import {
 
 // Installed plugin version. Mirrors plugin/package.json "version" and gui/update.js VERSION;
 // bump all three together when publishing a release.
-export const VERSION = "0.9.3"
+export const VERSION = "0.9.4"
 
 export const FORK_REPO = "Udder664/opencode-infinite"
 export const MANIFEST_URL =
