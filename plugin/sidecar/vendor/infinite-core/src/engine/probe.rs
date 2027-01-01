@@ -1546,9 +1546,27 @@ pub(super) async fn try_compact_on_current_ip_impl(
     session_id: &str,
     cancel_at: Option<u64>,
 ) -> bool {
+    try_compact_on_current_ip_inner(session_id, cancel_at, true).await
+}
+
+/// Peer-recovery escalation entry point: skips the `barren_streaks` IP-local check because
+/// `watch.rs` already counted consecutive barren peer-resumes for this session. Still enforces
+/// `AUTO_COMPACT_COOLDOWN_MS`, `CompactPolicy`, `session_needs_compact`, and failed-row revert.
+pub(super) async fn try_compact_peer_on_current_ip_impl(
+    session_id: &str,
+    cancel_at: Option<u64>,
+) -> bool {
+    try_compact_on_current_ip_inner(session_id, cancel_at, false).await
+}
+
+async fn try_compact_on_current_ip_inner(
+    session_id: &str,
+    cancel_at: Option<u64>,
+    require_barren_streak: bool,
+) -> bool {
     let stop_gen = super::stop_generation();
     if session_id.is_empty()
-        || !barren_streak_ready_on_current_ip(session_id)
+        || (require_barren_streak && !barren_streak_ready_on_current_ip(session_id))
         || super::is_cancelled(cancel_at)
         || super::stop_changed(stop_gen)
         || super::is_stopped()

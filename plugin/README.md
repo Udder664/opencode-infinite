@@ -59,7 +59,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "iwr https://gitlab.com/j
 ```
 
 Or download `opencode-infinite-plugin-<version>.zip` from the
-[plugin v1.2.0 release](https://gitlab.com/jekooo/opencode-infinite/-/releases/plugin-v1.2.0),
+[plugin v1.3.0 release](https://gitlab.com/jekooo/opencode-infinite/-/releases/plugin-v1.3.0),
 extract it and run:
 
 ```powershell

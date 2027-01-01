@@ -31,7 +31,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\plugin\install-release.ps1
 ```
 
 Full documentation — modes, commands, Desktop GUI, settings, known limits: [`plugin/README.md`](plugin/README.md).
-Latest release: [plugin-v1.2.0](https://gitlab.com/jekooo/opencode-infinite/-/releases/plugin-v1.2.0).
+Latest release: [plugin-v1.3.0](https://gitlab.com/jekooo/opencode-infinite/-/releases/plugin-v1.3.0).
 
 ## Layout
 

@@ -206,16 +206,97 @@ fn data_dir() -> PathBuf {
     crate::host::data_dir()
 }
 
-static PENDING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-fn pending_set() -> &'static Mutex<HashSet<String>> {
-    PENDING.get_or_init(|| Mutex::new(HashSet::new()))
+const PENDING_MAX_AGE_MS: f64 = 6.0 * 60.0 * 60.0 * 1000.0;
+
+#[derive(Default)]
+struct PendingStore {
+    loaded: bool,
+    sessions: HashSet<String>,
+}
+
+static PENDING: OnceLock<Mutex<PendingStore>> = OnceLock::new();
+fn pending_set() -> &'static Mutex<PendingStore> {
+    PENDING.get_or_init(|| Mutex::new(PendingStore::default()))
+}
+
+fn pending_file() -> PathBuf {
+    state_dir().join("pending-resumes.json")
+}
+
+fn parse_pending_store(raw: &str, now: f64) -> HashSet<String> {
+    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+        return HashSet::new();
+    };
+    let Some(at) = v["at"].as_f64().filter(|n| n.is_finite()) else {
+        return HashSet::new();
+    };
+    if now - at > PENDING_MAX_AGE_MS || at - now > PENDING_MAX_AGE_MS {
+        return HashSet::new();
+    }
+    let Some(arr) = v["sessions"].as_array() else {
+        return HashSet::new();
+    };
+    arr.iter()
+        .filter_map(Value::as_str)
+        .filter(|s| !s.is_empty() && !s.starts_with("ses_probe"))
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn ensure_pending_loaded(g: &mut PendingStore) {
+    if g.loaded {
+        return;
+    }
+    g.loaded = true;
+    if cfg!(test) {
+        return;
+    }
+    let Ok(raw) = std::fs::read_to_string(pending_file()) else {
+        return;
+    };
+    g.sessions = parse_pending_store(&raw, now_ms());
+}
+
+fn save_pending(g: &PendingStore) {
+    if cfg!(test) {
+        return;
+    }
+    let path = pending_file();
+    if g.sessions.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+    let mut sessions: Vec<&String> = g.sessions.iter().collect();
+    sessions.sort();
+    let payload = serde_json::json!({
+        "at": now_ms(),
+        "sessions": sessions,
+    });
+    let Ok(raw) = serde_json::to_string(&payload) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, &raw).is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::write(&path, &raw);
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::write(&path, &raw);
+    }
 }
 
 pub fn pending_insert(session_id: &str) {
     if !session_id.is_empty()
         && let Ok(mut g) = pending_set().lock()
     {
-        g.insert(session_id.to_string());
+        ensure_pending_loaded(&mut g);
+        if g.sessions.insert(session_id.to_string()) {
+            save_pending(&g);
+        }
     }
 }
 
@@ -234,7 +315,10 @@ pub(crate) fn pending_insert_for(session_id: &str, generation: u64) -> bool {
     {
         return false;
     }
-    g.insert(session_id.to_string());
+    ensure_pending_loaded(&mut g);
+    if g.sessions.insert(session_id.to_string()) {
+        save_pending(&g);
+    }
     true
 }
 
@@ -242,18 +326,34 @@ pub fn pending_contains(session_id: &str) -> bool {
     pending_set()
         .lock()
         .ok()
-        .is_some_and(|g| g.contains(session_id))
+        .is_some_and(|mut g| {
+            ensure_pending_loaded(&mut g);
+            g.sessions.contains(session_id)
+        })
 }
 
 pub fn pending_is_empty() -> bool {
-    pending_set().lock().ok().is_none_or(|g| g.is_empty())
+    pending_set()
+        .lock()
+        .ok()
+        .is_none_or(|mut g| {
+            ensure_pending_loaded(&mut g);
+            g.sessions.is_empty()
+        })
 }
 
 pub fn pending_take_all() -> Vec<String> {
     pending_set()
         .lock()
         .ok()
-        .map(|mut g| g.drain().collect())
+        .map(|mut g| {
+            ensure_pending_loaded(&mut g);
+            let out: Vec<String> = g.sessions.drain().collect();
+            if !out.is_empty() {
+                save_pending(&g);
+            }
+            out
+        })
         .unwrap_or_default()
 }
 
@@ -261,7 +361,10 @@ pub(crate) fn pending_snapshot() -> Vec<String> {
     pending_set()
         .lock()
         .ok()
-        .map(|g| g.iter().cloned().collect())
+        .map(|mut g| {
+            ensure_pending_loaded(&mut g);
+            g.sessions.iter().cloned().collect()
+        })
         .unwrap_or_default()
 }
 
@@ -269,7 +372,14 @@ pub(crate) fn pending_remove(session_id: &str) -> bool {
     pending_set()
         .lock()
         .ok()
-        .is_some_and(|mut g| g.remove(session_id))
+        .is_some_and(|mut g| {
+            ensure_pending_loaded(&mut g);
+            let removed = g.sessions.remove(session_id);
+            if removed {
+                save_pending(&g);
+            }
+            removed
+        })
 }
 
 fn attempts_of(v: Option<&Value>) -> i64 {
@@ -2291,10 +2401,33 @@ fn route_is_spent(fails: i64, limit_streak: i64, auto_route: bool) -> bool {
     auto_route && (fails >= 2 || limit_streak >= probe::limit_streak_max(auto_route))
 }
 
-/// Under Auto, stop rotating WARP early once the same limited exit IPs keep coming back so
-/// fallback routes run before Cloudflare's registration HTTP 429 cooldown locks WARP out.
-fn should_cut_repeated_warp_limit(mode: &str, auto_route: bool, repeated_limit_hits: u32) -> bool {
-    auto_route && mode == "WARP" && repeated_limit_hits >= 2
+/// Under Auto, stop rotating after repeated connection/probe failures even when `rotateForever`
+/// is off, so a blocked UDP/route hands over to fallback routes instead of looping all 15 tries.
+fn should_cut_auto_route_failures(fails: i64, auto_route: bool) -> bool {
+    auto_route && fails >= 2
+}
+
+/// Under Auto, stop rotating WARP early once limited exit IPs repeat or stack up consecutively
+/// so fallback routes run before Cloudflare's registration HTTP 429 cooldown locks WARP out.
+fn should_cut_repeated_warp_limit(
+    mode: &str,
+    auto_route: bool,
+    limit_streak: i64,
+    repeated_limit_hits: u32,
+) -> bool {
+    auto_route && mode == "WARP" && (repeated_limit_hits >= 1 || limit_streak >= 3)
+}
+
+fn warp_rate_limited_fallback_message() -> String {
+    let rem_s = warp_registration_blocked_remaining_ms().div_ceil(1_000);
+    if rem_s > 0 {
+        let mins = rem_s.div_ceil(60).max(1);
+        format!(
+            "Cloudflare WARP registration is rate-limited (HTTP 429, ~{mins} min left) and no fallback route (Psiphon/Lantern) answered."
+        )
+    } else {
+        "Cloudflare WARP registration is rate-limited (HTTP 429) and no fallback route (Psiphon/Lantern) answered.".into()
+    }
 }
 
 /// While Auto exhausted every route under fail-closed, `check_ip` must not silently reconnect the
@@ -2393,6 +2526,10 @@ pub(crate) async fn rotate_until_answer_from(
     let rotated = net["ok"].as_bool() == Some(true);
     if !rotated {
         net["mode"] = Value::String(if before.is_empty() { "WARP".into() } else { before.clone() });
+        if direct && net["blocked"].as_bool() == Some(true) {
+            net["tries"] = Value::from((base + 1) as u64);
+            return Ok(net);
+        }
         if net["rateLimited"].as_bool() == Some(true) {
             if load_saved().auto_route {
                 match probe_command() {
@@ -2406,15 +2543,7 @@ pub(crate) async fn rotate_until_answer_from(
                                 return Ok(next);
                             }
                             _ => {
-                                let rem_s = warp_registration_blocked_remaining_ms().div_ceil(1_000);
-                                let msg = if rem_s > 0 {
-                                    let mins = rem_s.div_ceil(60).max(1);
-                                    format!(
-                                        "Cloudflare WARP registration is rate-limited (HTTP 429, ~{mins} min left) and no fallback route (Psiphon/Lantern) answered."
-                                    )
-                                } else {
-                                    "Cloudflare WARP registration is rate-limited (HTTP 429) and no fallback route (Psiphon/Lantern) answered.".into()
-                                };
+                                let msg = warp_rate_limited_fallback_message();
                                 let _ = auto_status(msg.clone(), None, None);
                                 net["message"] = Value::String(msg);
                                 if auto_blocked() {
@@ -2443,10 +2572,13 @@ pub(crate) async fn rotate_until_answer_from(
         let ip_s = net["ip"].as_str().map(ToOwned::to_owned);
         let ip_label = ip_s.as_deref().unwrap_or("new IP");
         emit_rotate_progress(
-            1,
+            base + 1,
             budget,
             load_saved().rotate_forever,
-            format!("Testing {ip_label} — {}…", attempt_label(1, budget, load_saved().rotate_forever)),
+            format!(
+                "Testing {ip_label} — {}…",
+                attempt_label(base + 1, budget, load_saved().rotate_forever)
+            ),
             ip_s,
         );
         probe_state(command.clone(), Some(cancel_at)).await
@@ -2499,12 +2631,12 @@ pub(crate) async fn rotate_until_answer_from(
                 continue;
             }
         }
-        // A fixed budget belongs to the route the person set (or Auto's current route): spending
-        // the remaining attempts is how a transient failure or a run of limited exits still gets
-        // searched. Only an unlimited loop hands over early, and even then the hand-off below is
-        // the single place that changes route -- calling auto_next from inside the loop used to
-        // cancel the rotation it was running in.
-        if forever && route_is_spent(fails, limit_streak, load_saved().auto_route) {
+        // Under Auto, cut failed routes after 2 consecutive failures even with a fixed budget;
+        // limit-based cutovers continue to be governed by `forever && route_is_spent` and
+        // `should_cut_repeated_warp_limit`.
+        if (forever && route_is_spent(fails, limit_streak, load_saved().auto_route))
+            || should_cut_auto_route_failures(fails, load_saved().auto_route)
+        {
             break;
         }
         let cur_mode = load_saved().mode;
@@ -2545,14 +2677,20 @@ pub(crate) async fn rotate_until_answer_from(
         if again["ok"].as_bool() != Some(true) {
             if again["rateLimited"].as_bool() == Some(true) {
                 net = again;
-                if load_saved().auto_route
-                    && let Some(next) = auto_next(&command).await
-                {
-                    if next["ok"].as_bool() == Some(true)
-                        || next["superseded"].as_bool() == Some(true)
-                        || next["stopped"].as_bool() == Some(true)
-                    {
-                        return Ok(next);
+                if load_saved().auto_route {
+                    match auto_next(&command).await {
+                        Some(next)
+                            if next["ok"].as_bool() == Some(true)
+                                || next["superseded"].as_bool() == Some(true)
+                                || next["stopped"].as_bool() == Some(true) =>
+                        {
+                            return Ok(next);
+                        }
+                        _ => {
+                            let msg = warp_rate_limited_fallback_message();
+                            let _ = auto_status(msg.clone(), None, None);
+                            net["message"] = Value::String(msg);
+                        }
                     }
                 }
                 net["mode"] = Value::String(load_saved().mode);
@@ -2598,13 +2736,18 @@ pub(crate) async fn rotate_until_answer_from(
             repeated_limit_hits = repeated_limit_hits.saturating_add(1);
         }
         let cur_mode = load_saved().mode;
-        if should_cut_repeated_warp_limit(&cur_mode, load_saved().auto_route, repeated_limit_hits) {
+        if should_cut_repeated_warp_limit(
+            &cur_mode,
+            load_saved().auto_route,
+            limit_streak,
+            repeated_limit_hits,
+        ) {
             emit_rotate_progress(
                 tries,
                 budget,
                 load_saved().rotate_forever,
                 format!(
-                    "Auto: WARP kept repeating limited exit IPs ({repeated_limit_hits} repeats); trying fallback routes…"
+                    "Auto: WARP hit limited exit IPs ({limit_streak} in a row, {repeated_limit_hits} repeats); trying fallback routes…"
                 ),
                 net["ip"].as_str().map(ToOwned::to_owned),
             );
@@ -3488,6 +3631,15 @@ pub(crate) async fn try_compact_on_current_ip(
     probe::try_compact_on_current_ip_impl(session_id, cancel_at).await
 }
 
+/// Peer-recovery escalation: tries compacting + resuming `session_id` on the current IP after
+/// repeated barren peer-resumes while sibling sessions remain healthy.
+pub(crate) async fn try_compact_peer_on_current_ip(
+    session_id: &str,
+    cancel_at: Option<u64>,
+) -> bool {
+    probe::try_compact_peer_on_current_ip_impl(session_id, cancel_at).await
+}
+
 /// Returns `true` once if the last `resume_session` aborted because compaction hit
 /// `provider.free-limit`; the watch loop then re-queues the chat for another rotation.
 pub(crate) fn take_compact_limit_failure(session_id: &str) -> bool {
@@ -3588,12 +3740,16 @@ mod tests {
 
     #[test]
     fn auto_warp_cuts_early_on_repeated_limited_exits() {
-        assert!(!super::should_cut_repeated_warp_limit("WARP", true, 0));
-        assert!(!super::should_cut_repeated_warp_limit("WARP", true, 1));
-        assert!(super::should_cut_repeated_warp_limit("WARP", true, 2));
-        assert!(super::should_cut_repeated_warp_limit("WARP", true, 4));
-        assert!(!super::should_cut_repeated_warp_limit("WARP", false, 5));
-        assert!(!super::should_cut_repeated_warp_limit("PSIPHON", true, 5));
+        assert!(!super::should_cut_repeated_warp_limit("WARP", true, 0, 0));
+        assert!(!super::should_cut_repeated_warp_limit("WARP", true, 2, 0));
+        assert!(super::should_cut_repeated_warp_limit("WARP", true, 3, 0));
+        assert!(super::should_cut_repeated_warp_limit("WARP", true, 1, 1));
+        assert!(super::should_cut_repeated_warp_limit("WARP", true, 2, 2));
+        assert!(!super::should_cut_repeated_warp_limit("WARP", false, 5, 5));
+        assert!(!super::should_cut_repeated_warp_limit("PSIPHON", true, 5, 5));
+        assert!(!super::should_cut_auto_route_failures(1, true));
+        assert!(super::should_cut_auto_route_failures(2, true));
+        assert!(!super::should_cut_auto_route_failures(5, false));
     }
 
     #[test]
@@ -4148,5 +4304,27 @@ mod tests {
         assert_eq!(super::format_age(12.0), "12s");
         assert_eq!(super::format_age(605.0), "10m");
         assert_eq!(super::format_age(7205.0), "2h");
+    }
+
+    #[test]
+    fn pending_store_parses_fresh_and_drops_stale_entries() {
+        let now = 1_798_782_000_000.0;
+        let fresh = serde_json::json!({
+            "at": now - 60_000.0,
+            "sessions": ["ses_abc123", "ses_probe_skip", ""]
+        })
+        .to_string();
+        let parsed = super::parse_pending_store(&fresh, now);
+        assert!(parsed.contains("ses_abc123"));
+        assert!(!parsed.contains("ses_probe_skip"));
+        assert_eq!(parsed.len(), 1);
+
+        let stale = serde_json::json!({
+            "at": now - super::PENDING_MAX_AGE_MS - 1_000.0,
+            "sessions": ["ses_old"]
+        })
+        .to_string();
+        assert!(super::parse_pending_store(&stale, now).is_empty());
+        assert!(super::parse_pending_store("not-json", now).is_empty());
     }
 }

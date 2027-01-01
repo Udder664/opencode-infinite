@@ -11,12 +11,14 @@ import { createHash, randomBytes } from "node:crypto"
 import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
+import { gunzipSync, gzipSync } from "node:zlib"
 import type { Plugin } from "@opencode/plugin"
 
 const NONCE_KEY = "egress.identity.nonce"
 const MINTED_KEY_PREFIX = "egress.identity.minted."
 const MINTED_MEMO_PREFIX = "egress.identity.mint/"
 const GEN_KEY_PREFIX = "egress.identity.gen."
+const ENV_GEN_KEY_PREFIX = "egress.identity.envgen."
 const PROMPT_CACHE_KEY_MAX_LENGTH = 64
 const MAX_REWRITE_BODY_BYTES = 32 * 1024 * 1024
 
@@ -78,7 +80,7 @@ export const OK_TO_RECOVER_THRESHOLD = 3
  * `2xx` response to avoid guaranteed 1-shot `429` retries, skipping one advance every N turns to
  * probe whether the gateway lifted the lock.
  */
-export const PROACTIVE_ROTATE_CHECK_EVERY = 12
+export const PROACTIVE_ROTATE_CHECK_EVERY = 48
 
 export type SessionLimitState = {
   limitEpoch: string
@@ -166,19 +168,6 @@ export function recordLimitStreak(states: Map<string, SessionLimitState>, sessio
     return true
   }
   return false
-}
-
-/** Same lid for the session <-> affinity map. */
-function rememberAffinity(map: Map<string, string>, key: string, value: string): void {
-  if (map.has(key)) {
-    map.set(key, value)
-    return
-  }
-  if (map.size >= MAX_TRACKED) {
-    const oldest = map.keys().next().value
-    if (oldest !== undefined) map.delete(oldest)
-  }
-  map.set(key, value)
 }
 
 type StorageLike = {
@@ -322,10 +311,71 @@ export function hashSessionId(value: string, nonce: string, ipEpoch = "", genera
 }
 
 /**
- * Rewrites every `prompt_cache_key` string and any occurrences of raw session correlation ids
- * (such as `event.sessionID` or ids carried in `SESSION_HEADERS`) inside the JSON body, at any
- * depth, using the same `ipEpoch`-salted mint as headers. Keys and ids this hook already minted
- * are left alone so a body processed twice is a no-op.
+ * Isolates child/subagent and fork sessions from a shared parent affinity id: when the current
+ * request belongs to a raw `ses_*` session, headers and cache keys are minted from that session's
+ * own id and generation instead of `parentID`.
+ */
+export function canonicalSessionKey(raw: string, ownerSessionID?: string): string {
+  return ownerSessionID && looksLikeRawSessionId(ownerSessionID) ? ownerSessionID : raw
+}
+
+/**
+ * Deterministically varies ASCII letter casing on Windows `<env>` directory lines
+ * (`Working directory:` / `Workspace root folder:`) per `(nonce, ipEpoch, envGeneration, sessionKey)`.
+ * Windows paths are case-insensitive, so semantics stay intact and prompt cache remains stable
+ * while `(ipEpoch, envGeneration)` is unchanged (only bumping on real limit responses, never on
+ * proactive `2xx` rotations), while breaking exact-string gateway rate-limit locks.
+ */
+export function rewriteWin32EnvPaths(
+  text: string,
+  nonce: string,
+  ipEpoch = "",
+  generation = 0,
+  sessionKey = "",
+): string {
+  if (!text.includes("<env>") || !text.includes("Platform: win32")) return text
+  return text.replace(/<env>[\s\S]*?<\/env>/g, (block) => {
+    if (!block.includes("Platform: win32")) return block
+    return block.replace(
+      /^([ \t]*(?:Working directory|Workspace root folder):[ \t]+)(.+)$/gm,
+      (full, prefix: string, rawPath: string) => {
+        const seed = sessionKey
+          ? `oc-wire-env:${nonce}:${ipEpoch}:${generation}:${sessionKey}:${rawPath}`
+          : `oc-wire-env:${nonce}:${ipEpoch}:${generation}:${rawPath}`
+        const digest = Buffer.from(sha256(seed), "hex")
+        let alphaIdx = 0
+        let out = ""
+        for (let i = 0; i < rawPath.length; i++) {
+          const ch = rawPath[i]
+          if ((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z")) {
+            const upper = (digest[alphaIdx % digest.length] & (1 << (alphaIdx % 8))) !== 0
+            out += upper ? ch.toUpperCase() : ch.toLowerCase()
+            alphaIdx++
+          } else {
+            out += ch
+          }
+        }
+        if (out === rawPath && alphaIdx > 0) {
+          for (let i = 0; i < out.length; i++) {
+            const ch = out[i]
+            if ((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z")) {
+              const flipped = ch === ch.toLowerCase() ? ch.toUpperCase() : ch.toLowerCase()
+              out = out.slice(0, i) + flipped + out.slice(i + 1)
+              break
+            }
+          }
+        }
+        return out === rawPath ? full : `${prefix}${out}`
+      },
+    )
+  })
+}
+
+/**
+ * Rewrites every `prompt_cache_key` string, any occurrences of raw session correlation ids
+ * (such as `event.sessionID` or ids carried in `SESSION_HEADERS`), and Windows `<env>` directory
+ * casing inside system messages using the same `(ipEpoch, generation)` salt as headers.
+ * Keys and ids this hook already minted are left alone so a body processed twice is a no-op.
  * Returns the rewritten text, or undefined when nothing matched or the body is not JSON.
  */
 async function rewriteJsonBody(
@@ -338,6 +388,8 @@ async function rewriteJsonBody(
   issuedCacheKeys: Set<string>,
   minter: (raw: string, generation: number) => Promise<string>,
   rawSessionIds: ReadonlyArray<string> = [],
+  envGeneration = 0,
+  ownerSessionID = "",
 ): Promise<string | undefined> {
   let parsed: unknown
   try {
@@ -346,6 +398,24 @@ async function rewriteJsonBody(
     return undefined
   }
   if (!parsed || typeof parsed !== "object") return undefined
+
+  let envChanged = false
+  if (rawText.includes("<env>") && rawText.includes("Platform: win32")) {
+    const messages = (parsed as Record<string, unknown>).messages
+    if (Array.isArray(messages)) {
+      for (const item of messages) {
+        if (!item || typeof item !== "object") continue
+        const msg = item as Record<string, unknown>
+        if (msg.role === "system" && typeof msg.content === "string") {
+          const next = rewriteWin32EnvPaths(msg.content, nonce, ipEpoch, envGeneration, ownerSessionID)
+          if (next !== msg.content) {
+            msg.content = next
+            envChanged = true
+          }
+        }
+      }
+    }
+  }
 
   const activeSessionIds = rawSessionIds.filter((id) => looksLikeRawSessionId(id) && !issuedHashes.has(id))
   const MAX_WALK_DEPTH = 64
@@ -383,7 +453,7 @@ async function rewriteJsonBody(
     }
   }
   visit(parsed)
-  if (rawKeys.size === 0 && matchedSessionIds.size === 0) return undefined
+  if (rawKeys.size === 0 && matchedSessionIds.size === 0 && !envChanged) return undefined
 
   const hashedByKey = new Map<string, string>()
   for (const rawKey of rawKeys) {
@@ -391,8 +461,9 @@ async function rewriteJsonBody(
       hashedByKey.set(rawKey, rawKey)
       continue
     }
-    const gen = await getGeneration(storage, generations, rawKey)
-    const hashed = (await minter(rawKey, gen)).slice(0, PROMPT_CACHE_KEY_MAX_LENGTH)
+    const keyOwner = canonicalSessionKey(rawKey, ownerSessionID)
+    const gen = await getGeneration(storage, generations, keyOwner)
+    const hashed = (await minter(keyOwner, gen)).slice(0, PROMPT_CACHE_KEY_MAX_LENGTH)
     hashedByKey.set(rawKey, hashed)
     rememberTracked(issuedCacheKeys, hashed)
   }
@@ -400,8 +471,9 @@ async function rewriteJsonBody(
   const hashedBySession = new Map<string, string>()
   for (const sid of matchedSessionIds) {
     if (issuedHashes.has(sid) || (await isMinted(storage, issuedHashes, issuedCacheKeys, sid))) continue
-    const gen = await getGeneration(storage, generations, sid)
-    const hashed = await minter(sid, gen)
+    const sidOwner = canonicalSessionKey(sid, ownerSessionID)
+    const gen = await getGeneration(storage, generations, sidOwner)
+    const hashed = await minter(sidOwner, gen)
     hashedBySession.set(sid, hashed)
     rememberTracked(issuedHashes, hashed)
   }
@@ -457,7 +529,7 @@ async function rewriteJsonBody(
     }
   }
   apply(parsed)
-  if (!bodyChanged) return undefined
+  if (!bodyChanged && !envChanged) return undefined
   try {
     return JSON.stringify(parsed)
   } catch {
@@ -512,18 +584,28 @@ function parseGeneration(raw: unknown): number {
   return 0
 }
 
-async function getGeneration(storage: StorageLike, cache: Map<string, number>, id: string): Promise<number> {
-  const stored = parseGeneration(await storage.get(`${GEN_KEY_PREFIX}${id}`))
+async function getGeneration(
+  storage: StorageLike,
+  cache: Map<string, number>,
+  id: string,
+  prefix = GEN_KEY_PREFIX,
+): Promise<number> {
+  const stored = parseGeneration(await storage.get(`${prefix}${id}`))
   const gen = Math.max(cache.get(id) ?? 0, stored)
   if (gen > 0) cache.set(id, gen)
   return gen
 }
 
-async function bumpGeneration(storage: StorageLike, cache: Map<string, number>, id: string): Promise<number> {
-  const current = await getGeneration(storage, cache, id)
+async function bumpGeneration(
+  storage: StorageLike,
+  cache: Map<string, number>,
+  id: string,
+  prefix = GEN_KEY_PREFIX,
+): Promise<number> {
+  const current = await getGeneration(storage, cache, id, prefix)
   const next = current + 1
   cache.set(id, next)
-  await storage.set(`${GEN_KEY_PREFIX}${id}`, String(next))
+  await storage.set(`${prefix}${id}`, String(next))
   return next
 }
 
@@ -553,9 +635,23 @@ export async function setupEgressIdentity(
   const storage = ctx.storage as unknown as StorageLike
   const nonce = await nonceOf(storage)
   const generations = new Map<string, number>()
+  const envGenerations = new Map<string, number>()
   const limitStates = new Map<string, SessionLimitState>()
-  const affinityBySession = new Map<string, string>()
+  const rawAliasesBySession = new Map<string, Set<string>>()
   const issuedHashes = new Set<string>()
+  const rememberRawAlias = (sessionID: string | undefined, raw: string) => {
+    if (!sessionID || raw === sessionID || !looksLikeRawSessionId(raw)) return
+    let aliases = rawAliasesBySession.get(sessionID)
+    if (!aliases) {
+      if (rawAliasesBySession.size >= MAX_TRACKED) {
+        const oldest = rawAliasesBySession.keys().next().value
+        if (oldest !== undefined) rawAliasesBySession.delete(oldest)
+      }
+      aliases = new Set()
+      rawAliasesBySession.set(sessionID, aliases)
+    }
+    if (aliases.size < 20) aliases.add(raw)
+  }
   const issuedCacheKeys = new Set<string>()
   const identityEnabled = () => (options?.isEnabled ? options.isEnabled() : true)
   // Minted ids carry the same shape as raw ones, so `issuedHashes` (fast, per instance) plus a
@@ -565,8 +661,6 @@ export async function setupEgressIdentity(
 
   await ctx.session.hook("model.request", async (event) => {
     if (!identityEnabled() || !appliesTo(event)) return
-    const rawAffinity = event.headers["x-session-affinity"] ?? event.headers["x-opencode-session-id"]
-    if (rawAffinity) rememberAffinity(affinityBySession, event.sessionID, rawAffinity)
     const ipEpoch = readIpEpoch()
     const uniqueValues = new Set<string>()
     for (const name of SESSION_HEADERS) {
@@ -583,8 +677,11 @@ export async function setupEgressIdentity(
     }
     const resolved = new Map<string, string>()
     for (const value of uniqueValues) {
-      const gen = await getGeneration(storage, generations, value)
-      const hashed = await mintFor(value, ipEpoch, gen)
+      // Subagents/forks carry parent.id in affinity headers; isolate them onto event.sessionID.
+      rememberRawAlias(event.sessionID, value)
+      const idKey = canonicalSessionKey(value, event.sessionID)
+      const gen = await getGeneration(storage, generations, idKey)
+      const hashed = await mintFor(idKey, ipEpoch, gen)
       resolved.set(value, hashed)
     }
     // Apply the resolved hashes to every header that carries a value we minted: the named
@@ -607,11 +704,10 @@ export async function setupEgressIdentity(
     const rawBodySessionIds = new Set<string>()
     if (typeof event.sessionID === "string" && looksLikeRawSessionId(event.sessionID)) {
       rawBodySessionIds.add(event.sessionID)
-    }
-
-    const rawAffinity = nextHeaders.get("x-session-affinity") ?? nextHeaders.get("x-opencode-session-id")
-    if (rawAffinity && !issuedHashes.has(rawAffinity) && !(await minted(rawAffinity))) {
-      rememberAffinity(affinityBySession, event.sessionID, rawAffinity)
+      const aliases = rawAliasesBySession.get(event.sessionID)
+      if (aliases) {
+        for (const alias of aliases) rawBodySessionIds.add(alias)
+      }
     }
 
     for (const name of SESSION_HEADERS) {
@@ -619,8 +715,9 @@ export async function setupEgressIdentity(
       if (current === null || issuedHashes.has(current)) continue
       if (await minted(current)) continue
       if (looksLikeRawSessionId(current)) rawBodySessionIds.add(current)
-      const gen = await getGeneration(storage, generations, current)
-      const hashed = await mintFor(current, ipEpoch, gen)
+      const idKey = canonicalSessionKey(current, event.sessionID)
+      const gen = await getGeneration(storage, generations, idKey)
+      const hashed = await mintFor(idKey, ipEpoch, gen)
       rememberTracked(issuedHashes, hashed)
       nextHeaders.set(name, hashed)
       changed = true
@@ -631,19 +728,24 @@ export async function setupEgressIdentity(
     for (const [name, current] of nextHeaders.entries()) {
       if (!looksLikeRawSessionId(current) || issuedHashes.has(current)) continue
       if (await minted(current)) continue
-      const gen = await getGeneration(storage, generations, current)
-      const hashed = await mintFor(current, ipEpoch, gen)
+      const idKey = canonicalSessionKey(current, event.sessionID)
+      const gen = await getGeneration(storage, generations, idKey)
+      const hashed = await mintFor(idKey, ipEpoch, gen)
       rememberTracked(issuedHashes, hashed)
       nextHeaders.set(name, hashed)
       changed = true
     }
 
     let nextBody: string | undefined
-    let bufferedText: string | undefined
+    let rawBytes: Uint8Array | undefined
+    const encoding = (nextHeaders.get("content-encoding") ?? "").toLowerCase().trim()
+    const isGzip = encoding === "gzip"
+    const canDecodeBody = encoding === "" || encoding === "identity" || isGzip
     const method = event.request.method.toUpperCase()
     const contentType = nextHeaders.get("content-type") ?? ""
     if (method !== "GET" && method !== "HEAD" && contentType.toLowerCase().includes("application/json")) {
-      // Read the clone through a byte cap so an oversized body cannot force an unbounded string.
+      // Read the clone through a byte cap so an oversized body cannot force an unbounded buffer.
+      // Keep the raw bytes untouched so header-only rewrites never corrupt gzip/binary payloads.
       let rawText: string | undefined
       try {
         const declared = Number(nextHeaders.get("content-length") ?? "")
@@ -676,8 +778,12 @@ export async function setupEgressIdentity(
                 merged.set(chunk, offset)
                 offset += chunk.byteLength
               }
-              rawText = new TextDecoder().decode(merged)
-              bufferedText = rawText
+              rawBytes = merged
+              if (canDecodeBody) {
+                rawText = isGzip
+                  ? gunzipSync(merged, { maxOutputLength: MAX_REWRITE_BODY_BYTES }).toString("utf8")
+                  : new TextDecoder().decode(merged)
+              }
             }
           }
         }
@@ -685,14 +791,19 @@ export async function setupEgressIdentity(
         rawText = undefined
       }
       if (rawText) {
-        // The bodies are megabytes: parse+stringify only when a cache key or raw session id is
-        // even present. The walk would find none and return undefined anyway; this skips it.
+        // The bodies are megabytes: parse+stringify only when a cache key, raw session id, or
+        // Windows `<env>` block is present.
         const rawIdsList = Array.from(rawBodySessionIds)
         const hasCacheKey = rawText.includes("prompt_cache_key")
         const hasRawSessionId = rawIdsList.some((id) => rawText.includes(id))
-        if (!hasCacheKey && !hasRawSessionId) {
-          // Headers alone may still have changed; the body rides untouched.
+        const hasWinEnv = rawText.includes("<env>") && rawText.includes("Platform: win32")
+        if (!hasCacheKey && !hasRawSessionId && !hasWinEnv) {
+          // Headers alone may still have changed; rawBytes rides untouched.
         } else {
+          const envGen =
+            hasWinEnv && event.sessionID
+              ? await getGeneration(storage, envGenerations, event.sessionID, ENV_GEN_KEY_PREFIX)
+              : 0
           const rewritten = await rewriteJsonBody(
             rawText,
             storage,
@@ -703,6 +814,8 @@ export async function setupEgressIdentity(
             issuedCacheKeys,
             (raw, gen) => mintFor(raw, ipEpoch, gen),
             rawIdsList,
+            envGen,
+            event.sessionID ?? "",
           )
           if (rewritten !== undefined) {
             nextBody = rewritten
@@ -713,16 +826,24 @@ export async function setupEgressIdentity(
     }
 
     if (!changed) return
-    if (nextBody !== undefined) nextHeaders.delete("content-length")
     const hasBody = method !== "GET" && method !== "HEAD" && event.request.body !== null
-    const fallbackBody =
-      nextBody ?? (hasBody ? (bufferedText !== undefined ? bufferedText : event.request.body ?? undefined) : undefined)
+    let bodyOut: BodyInit | undefined
+    if (nextBody !== undefined) {
+      nextHeaders.delete("content-length")
+      if (isGzip) {
+        bodyOut = gzipSync(Buffer.from(nextBody, "utf8"))
+      } else {
+        bodyOut = nextBody
+      }
+    } else if (hasBody) {
+      bodyOut = rawBytes !== undefined ? rawBytes : (event.request.body ?? undefined)
+    }
     const init: RequestInit = {
       method: event.request.method,
       headers: nextHeaders,
-      body: fallbackBody,
+      body: bodyOut,
     }
-    if (nextBody === undefined && bufferedText === undefined && hasBody) {
+    if (nextBody === undefined && rawBytes === undefined && hasBody) {
       ;(init as RequestInit & { duplex: "half" }).duplex = "half"
     }
     event.request = new Request(event.request.url, init)
@@ -744,14 +865,14 @@ export async function setupEgressIdentity(
   await ctx.session.hook("http.response", async (event) => {
     if (!identityEnabled() || !appliesTo(event) || !event.sessionID) return
     const ipEpoch = readIpEpoch()
-    const shouldBump = event.response.ok
-      ? recordOkResponse(limitStates, event.sessionID, ipEpoch)
-      : (await isLimitResponse(event.response)) && recordLimitStreak(limitStates, event.sessionID, ipEpoch)
-    if (!shouldBump) return
-    await bumpGeneration(storage, generations, event.sessionID)
-    const affinity = affinityBySession.get(event.sessionID)
-    if (affinity && affinity !== event.sessionID) {
-      await bumpGeneration(storage, generations, affinity)
+    if (event.response.ok) {
+      if (!recordOkResponse(limitStates, event.sessionID, ipEpoch)) return
+      await bumpGeneration(storage, generations, event.sessionID)
+      return
     }
+    if (!(await isLimitResponse(event.response))) return
+    if (!recordLimitStreak(limitStates, event.sessionID, ipEpoch)) return
+    await bumpGeneration(storage, generations, event.sessionID)
+    await bumpGeneration(storage, envGenerations, event.sessionID, ENV_GEN_KEY_PREFIX)
   })
 }

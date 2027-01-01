@@ -851,7 +851,7 @@ export default Plugin.define({
           // already torn down
         }
       }
-      sidecar.stop()
+      sidecar.stop({ keepAlive: true })
       throw error
     }
 
@@ -1652,7 +1652,7 @@ export default Plugin.define({
           // already torn down
         }
       }
-      sidecar.stop()
+      sidecar.stop({ keepAlive: true })
       if (autoResumeTasks.size > 0) {
         await Promise.race([
           Promise.allSettled([...autoResumeTasks]).then(() => undefined),
