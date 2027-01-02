@@ -31,7 +31,7 @@ describe("plugin updater", () => {
         // The fixture is the last published signed release; a local version bump is only
         // signed on publish, so the manifest version can lag update.VERSION.
         expect(verified.manifest.version).toMatch(/^\d+\.\d+\.\d+$/);
-        expect(verified.manifest.archives["windows-x64"].archive).toBe(`opencode-infinite-plugin-${verified.manifest.version}-windows-x64.zip`);
+        expect(verified.manifest.archives["windows-x64"]).toBeUndefined();
         expect(verified.manifest.archives["linux-x64"].archive).toBe(`opencode-infinite-plugin-${verified.manifest.version}-linux-x64.tar.gz`);
 
         const tamperedManifest = new Uint8Array(manifestBytes);
@@ -52,20 +52,19 @@ describe("plugin updater", () => {
                 return { ok: false, status: 404 };
             },
         };
-    const same = await update.checkForUpdate(http, verifiedVersion(), "windows-x64");
+    const same = await update.checkForUpdate(http, verifiedVersion(), "linux-x64");
     expect(same.ok).toBe(true);
     expect(same.available).toBe(false);
-
-        const older = await update.checkForUpdate(http, "0.0.1", "windows-x64");
-        expect(older.ok).toBe(true);
-        expect(older.available).toBe(true);
-        expect(older.available && older.sha256).toBe(verifiedSha("windows-x64"));
-        expect(older.available && older.archiveName).toBe(`opencode-infinite-plugin-${verifiedVersion()}-windows-x64.zip`);
 
         const linux = await update.checkForUpdate(http, "0.0.1", "linux-x64");
         expect(linux.ok).toBe(true);
         expect(linux.available && linux.archiveName).toBe(`opencode-infinite-plugin-${verifiedVersion()}-linux-x64.tar.gz`);
         expect(linux.available && linux.sha256).toBe(verifiedSha("linux-x64"));
+
+        // Windows builds are discontinued: no update is offered for that platform.
+        const windows = await update.checkForUpdate(http, "0.0.1", "windows-x64");
+        expect(windows.ok).toBe(true);
+        expect(windows.available).toBe(false);
 
         const unsupported = await update.checkForUpdate(http, "0.0.1", null);
         expect(unsupported.ok).toBe(false);
@@ -76,7 +75,7 @@ describe("plugin updater", () => {
                 return { ok: true, status: 200, bytes: new Uint8Array(Buffer.from("AAAA")) };
             },
         };
-        const bad = await update.checkForUpdate(badHttp, "0.0.1", "windows-x64");
+        const bad = await update.checkForUpdate(badHttp, "0.0.1", "linux-x64");
         expect(bad.ok).toBe(false);
     });
 

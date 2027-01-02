@@ -36,7 +36,7 @@ On Linux/macOS the same steps run through the POSIX installers (install layout:
 `~/.config/opencode-infinite-plugin`):
 
 ```sh
-bash plugin/install.sh --run          # or: bash plugin/install.sh --smoke
+sh plugin/install.sh --run            # or: sh plugin/install.sh --smoke
 cd plugin/sidecar && cargo test --locked && cargo build --release --locked
 ```
 

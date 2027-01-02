@@ -1,16 +1,11 @@
 {
   "schema": 1,
-  "version": "0.9.4",
+  "version": "0.9.5",
   "archives": {
-    "windows-x64": {
-      "archive": "opencode-infinite-plugin-0.9.4-windows-x64.zip",
-      "sha256": "adf36c4ccaf1e71e11b9c396dc11c88566b09bfb405e444e313f57135510c9a4",
-      "size": 4669361
-    },
     "linux-x64": {
-      "archive": "opencode-infinite-plugin-0.9.4-linux-x64.tar.gz",
-      "sha256": "9fe44b5e17af30897c9656bfc9a0a3f6c0dd536acc835343fc09fc42b4f241d1",
-      "size": 4511484
+      "archive": "opencode-infinite-plugin-0.9.5-linux-x64.tar.gz",
+      "sha256": "eaadc915b63292a3d639dd6eabcb4800082d8a87385f44c4aa0ba24ea5065071",
+      "size": 4585331
     }
   }
 }

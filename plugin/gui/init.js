@@ -215,6 +215,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     function themeInfo() {
+        const before = JSON.stringify([state.theme, state.themeColors || null]);
         try {
             const info = Theme.Current();
             const scheme = (info && info.scheme) || (Theme.IsDark() ? "dark" : "light");
@@ -248,6 +249,7 @@ module.exports = plugin.defineWindow((ctx) => {
         } catch {
             // Theme is read-only on the plugin API; keep whatever was read last.
         }
+        return before !== JSON.stringify([state.theme, state.themeColors || null]);
     }
 
     let customThemeContrib = null;
@@ -266,8 +268,7 @@ module.exports = plugin.defineWindow((ctx) => {
     try {
         if (Theme.Changed && typeof Theme.Changed.Connect === "function") {
             themeChangedOff = Theme.Changed.Connect(() => {
-                themeInfo();
-                changed.Fire();
+                if (themeInfo()) changed.Fire();
                 // A theme switch can tear down the overlay slot and leave state.wallImage
                 // pointing at a path the host no longer paints. Re-fetch when the cached
                 // image is missing or stale so the wallpaper comes back on its own.
@@ -295,6 +296,14 @@ module.exports = plugin.defineWindow((ctx) => {
         const value = text == null ? "" : String(text);
         const ed = editors[name];
         if (ed.Focused()) return;
+        try {
+            if (typeof ed.Length === "function" && ed.Length() !== value.length) {
+                ed.SetText(value);
+                return;
+            }
+        } catch {
+            // Older hosts hide Length; fall back to comparing Text().
+        }
         if (ed.Text() !== value) ed.SetText(value);
     }
 
@@ -339,7 +348,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
     actions.toast = toast;
 
-    // Checks the signed plugin-update manifest on GitHub. Failures are kept out of the UI
+    // Checks the signed plugin-update manifest on the fork's GitHub main branch. Failures are kept out of the UI
     // (version row only) and never offer an update unless the RSA signature verifies.
     actions.checkUpdate = async (force) => {
         if (state.disposed || updateChecking) return;
@@ -837,6 +846,14 @@ module.exports = plugin.defineWindow((ctx) => {
 
     const runLoad = async (full) => {
         if (state.disposed) return;
+        const before = JSON.stringify([
+            state.status,
+            state.options,
+            state.sidecarInstanceId,
+            state.sidecarOffline,
+            state.hydrated,
+        ]);
+        const beforeEditors = editorsKey();
         const res = await api.status().catch(() => null);
         if (state.disposed) return;
         state.pollCount += 1;
@@ -883,7 +900,14 @@ module.exports = plugin.defineWindow((ctx) => {
                 state.sidecarOffline = true;
             }
         }
-        changed.Fire();
+        const after = JSON.stringify([
+            state.status,
+            state.options,
+            state.sidecarInstanceId,
+            state.sidecarOffline,
+            state.hydrated,
+        ]);
+        if (before !== after || beforeEditors !== editorsKey()) changed.Fire();
         if (res && res.ok && (full || state.pollCount % EXTRAS_EVERY === 0)) {
             await Promise.all([
                 actions.loadTokens(),
@@ -981,7 +1005,9 @@ module.exports = plugin.defineWindow((ctx) => {
         const res = await api.history().catch(() => null);
         if (state.disposed) return;
         if (res && res.ok) {
-            state.history = Array.isArray(res.history) ? res.history : [];
+            const next = Array.isArray(res.history) ? res.history : [];
+            if (JSON.stringify(state.history) === JSON.stringify(next)) return;
+            state.history = next;
             changed.Fire();
         }
     };
@@ -1175,7 +1201,9 @@ module.exports = plugin.defineWindow((ctx) => {
         if (state.disposed) return;
         const res = await api.lockHolder().catch(() => null);
         if (state.disposed) return;
-        state.lockHolder = res && res.ok !== false && typeof res.result === "string" ? res.result : "";
+        const next = res && res.ok !== false && typeof res.result === "string" ? res.result : "";
+        if (state.lockHolder === next) return;
+        state.lockHolder = next;
         changed.Fire();
     };
 
@@ -1536,7 +1564,15 @@ module.exports = plugin.defineWindow((ctx) => {
         const wall = `${state.wallOpacity}:${state.wallImage ? state.wallImage.path : ""}:${state.wallMessage}:${state.wallPicking ? 1 : 0}`;
         const upd = state.update || {};
         const updateKey = `${upd.status || ""}:${upd.available ? 1 : 0}:${upd.version || ""}`;
-        return `${changed.Version()}:${state.pollCount}:${state.settingsTab}:${state.busy ? 1 : 0}:${th}:${wall}:${updateKey}`;
+        return `${changed.Version()}:${state.settingsTab}:${state.busy ? 1 : 0}:${th}:${wall}:${updateKey}`;
+    }
+
+    function editorsKey() {
+        let key = "";
+        for (const name of Object.keys(editors)) {
+            key += `${editorVersion(editors[name])},`;
+        }
+        return key;
     }
 
     function ink(look) {
@@ -1753,8 +1789,12 @@ module.exports = plugin.defineWindow((ctx) => {
         lookChangedOff = null;
     });
 
+    let lastLookKey = JSON.stringify(currentLook());
     lookChangedOff = lookValue.Changed.Connect(() => {
         if (state.disposed) return;
+        const nextLookKey = JSON.stringify(currentLook());
+        if (nextLookKey === lastLookKey) return;
+        lastLookKey = nextLookKey;
         syncEditorsFromState();
         syncCustomTheme();
         changed.Fire();
@@ -1833,7 +1873,7 @@ module.exports = plugin.defineWindow((ctx) => {
         title: "Infinite settings",
         size: "x-large",
         render: (view) =>
-            view.Memo("infinite-settings-dialog", version(), () => {
+            view.Memo("infinite-settings-dialog", `${version()}:${editorsKey()}`, () => {
                 let body;
                 try {
                     body = settings.renderSettings(view, env);
@@ -1907,7 +1947,7 @@ module.exports = plugin.defineWindow((ctx) => {
         title: "AGENTS.md",
         size: "x-large",
         render: (view) =>
-            view.Memo("infinite-agents-dialog", `${version()}:${editorVersion(editors.agentsContent)}`, () => {
+            view.Memo("infinite-agents-dialog", `${version()}:${editorVersion(editors.agentsContent)}:${editorVersion(editors.agentsName)}`, () => {
                 let body;
                 try {
                     body = settings.renderAgents(view, env);
@@ -2269,6 +2309,14 @@ module.exports = plugin.defineWindow((ctx) => {
         .catch(() => null)
         .then(async () => {
             if (state.disposed) return;
+            const before = JSON.stringify([
+                state.status,
+                state.options,
+                state.sidecarInstanceId,
+                state.sidecarOffline,
+                state.hydrated,
+            ]);
+            const beforeEditors = editorsKey();
             const started = await api.status().catch(() => null);
             if (state.disposed) return;
             if (started && started.ok) {
@@ -2279,7 +2327,15 @@ module.exports = plugin.defineWindow((ctx) => {
                 state.options = started.options || {};
                 state.hydrated = true;
                 syncEditorsFromState();
-                themeInfo();
+                const themeChanged = themeInfo();
+                const after = JSON.stringify([
+                    state.status,
+                    state.options,
+                    state.sidecarInstanceId,
+                    state.sidecarOffline,
+                    state.hydrated,
+                ]);
+                if (themeChanged || before !== after || beforeEditors !== editorsKey()) changed.Fire();
                 await Promise.all([
                     actions.loadTokens(),
                     actions.loadUsage(true),
@@ -2289,12 +2345,19 @@ module.exports = plugin.defineWindow((ctx) => {
                     actions.loadHostLook(),
                 ]);
                 if (state.disposed) return;
+                const resyncBefore = editorsKey();
                 syncEditorsFromState();
                 syncCustomTheme();
-                changed.Fire();
+                if (resyncBefore !== editorsKey()) changed.Fire();
             } else {
                 pollFailures += 1;
-                changed.Fire();
+                if (before !== JSON.stringify([
+                    state.status,
+                    state.options,
+                    state.sidecarInstanceId,
+                    state.sidecarOffline,
+                    state.hydrated,
+                ]) || beforeEditors !== editorsKey()) changed.Fire();
             }
         });
     void loadQueue.catch(() => {});

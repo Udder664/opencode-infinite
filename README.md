@@ -30,8 +30,9 @@ Windows 11 port of **kitty** by **Kovid Goyal** (GPLv3). See
 ## Install
 
 Platform support and the full option list live in
-[`plugin/README.md`](plugin/README.md#platform-support): Windows x64 and Linux x64 have prebuilt
-release archives; macOS builds the sidecar from the source archive with Cargo.
+[`plugin/README.md`](plugin/README.md#platform-support): **Linux x86_64 is the only actively
+published release from v0.9.5 onward**; the Windows x64 and macOS installers from earlier releases
+remain in the tree but are no longer built, updated or offered by the signed update feed.
 
 ### Windows x64 (no Rust toolchain needed, no administrator rights)
 
@@ -92,7 +93,7 @@ If you are upgrading from an upstream build or from ≤ 0.8.0, update manually o
 | `plugin/` | the plugin package: server/TUI/Desktop halves (`src/`, `gui/`), Rust sidecar with the vendored engine (`sidecar/`), installers, tests, scripts |
 | `agents/` | `AGENTS.md` presets the plugin installer ships |
 | `plugin-update.json`, `plugin-update.json.sig` | the signed auto-update manifest the plugin checks from `main` |
-| `ci/`, `.github/workflows/` | fork build/packaging and release workflow for Windows x64 and Linux x64 |
+| `ci/`, `.github/workflows/` | fork build/packaging and release workflow for Linux x64 (Windows/macOS scripts kept for reference only) |
 
 The upstream Rune and Electron desktop apps are frozen on the upstream `desktop` branch (last
 desktop release: v2.67.0); upstream `main` carries the plugin only. This fork keeps its

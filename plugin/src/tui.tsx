@@ -18,6 +18,7 @@ type Options = {
   attempts?: number
   rotateForever?: boolean
   autoResumeGoal?: boolean
+  sessionIdentityRewrite?: boolean
   autoRoute?: boolean
   warpStable?: boolean
   failClosed?: boolean
@@ -230,6 +231,7 @@ function statusText(s: Status): string {
     `rotating: ${s.rotating ? "yes" : "no"} / recovering: ${s.recovering ? "yes" : "no"} / blocked: ${s.blocked ? "yes" : "no"}`,
     `spent exits: ${s.burned}`,
     `auto-rotate: ${o.auto === false ? "off" : "on"} / attempts: ${o.attempts ?? 15}`,
+    `auto route failover: ${o.autoRoute ? "on" : "off"} / session ID rewrite: ${o.sessionIdentityRewrite ? "on" : "off"}`,
     `rotate until it works: ${o.rotateForever ? "on" : "off"} / auto-resume goal: ${o.autoResumeGoal ? "on" : "off"}`,
     `warp stable: ${o.warpStable ? "on" : "off"} / fail closed: ${o.failClosed ? "on" : "off"}`,
     `warp tunnel: ${s.warp ? "ready" : "not available"} / tor: ${s.tor ? "active" : "not active"} / auto route: ${o.autoRoute ? "on" : "off"}`,
@@ -541,6 +543,7 @@ export default Plugin.define({
             textOption("attempts", "Attempts per rotation", String(o.attempts ?? 15), "Retries", "info", "Tries before giving up"),
             toggleOption("rotateForever", "Rotate until it works", o.rotateForever === true, "Retries", "Keep trying until an exit works"),
             toggleOption("autoResumeGoal", "Auto-resume goal", o.autoResumeGoal === true, "Retries", "Resume the goal after rotating"),
+            toggleOption("sessionIdentityRewrite", "Rewrite session IDs", o.sessionIdentityRewrite === true, "Retries", "Rotate session IDs on limits (off in fresh installs)"),
             menuOption({ title: "Back", value: "back", description: "Return to settings" }),
           ],
         })
@@ -579,6 +582,7 @@ export default Plugin.define({
           autoRoute: o.autoRoute === true,
           rotateForever: o.rotateForever === true,
           autoResumeGoal: o.autoResumeGoal === true,
+          sessionIdentityRewrite: o.sessionIdentityRewrite === true,
         }
         if (picked in toggles) await setOptions({ [picked]: !toggles[picked] })
       }

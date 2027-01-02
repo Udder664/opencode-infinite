@@ -1,2 +1,4 @@
 .claude/
 dist/
+plugin/sidecar/vendor/*/target/
+plugin/native/deepai-machine-rs/target/

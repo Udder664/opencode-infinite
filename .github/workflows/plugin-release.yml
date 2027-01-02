@@ -103,85 +103,9 @@ jobs:
           path: dist/release/*
           if-no-files-found: error
 
-  windows-x64:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Determine version
-        id: version
-        shell: powershell
-        run: |
-          if ($env:GITHUB_REF -like 'refs/tags/plugin-v*') {
-            $version = $env:GITHUB_REF_NAME.Substring(8)
-          } else {
-            $package = Get-Content -LiteralPath 'plugin\package.json' -Raw | ConvertFrom-Json
-            $version = [string]$package.version
-          }
-          [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "version=$version`n")
-          Write-Host "version=$version"
-
-      - name: Validate PowerShell scripts
-        shell: powershell
-        run: |
-          $failed = $false
-          foreach ($file in @('plugin\install.ps1', 'plugin\install-release.ps1', 'ci\package-plugin-windows.ps1')) {
-            $tokens = $null
-            $errors = $null
-            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path -LiteralPath $file).Path, [ref]$tokens, [ref]$errors)
-            if ($errors.Count -gt 0) {
-              $failed = $true
-              foreach ($err in $errors) { Write-Host "$file`: $($err.Message)" }
-            }
-          }
-          if ($failed) { exit 1 }
-
-      - name: Test engine auto order
-        run: cargo test --locked --manifest-path plugin/sidecar/vendor/infinite-core/Cargo.toml auto_
-
-      - name: Test sidecar
-        run: cargo test --locked --manifest-path plugin/sidecar/Cargo.toml
-
-      - name: Package Windows x64 plugin
-        shell: powershell
-        run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File ci\package-plugin-windows.ps1 -Version "${{ steps.version.outputs.version }}"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Check release archive and smoke test
-        shell: powershell
-        run: |
-          $version = "${{ steps.version.outputs.version }}"
-          $zip = "dist\release\opencode-infinite-plugin-$version-windows-x64.zip"
-          $shaFile = "$zip.sha256"
-          if (-not (Test-Path -LiteralPath $zip -PathType Leaf)) { throw "missing archive $zip" }
-          $want = ((Get-Content -LiteralPath $shaFile -Raw).Trim() -split '\s+')[0]
-          $have = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($have -ne $want) { throw "checksum mismatch for $zip" }
-          $smoke = Join-Path $env:RUNNER_TEMP ("plugin-smoke-" + [guid]::NewGuid().ToString('N'))
-          Expand-Archive -LiteralPath $zip -DestinationPath $smoke -Force
-          $root = Join-Path $smoke "opencode-infinite-plugin-$version-windows-x64"
-          if (-not (Test-Path -LiteralPath (Join-Path $root 'LICENSE') -PathType Leaf)) { throw 'archive is missing LICENSE' }
-          if (-not (Test-Path -LiteralPath (Join-Path $root 'plugin\THIRD-PARTY-NOTICES.md') -PathType Leaf)) { throw 'archive is missing third-party notices' }
-          $binEntries = @(Get-ChildItem -LiteralPath (Join-Path $root 'plugin\sidecar\bin') -Force)
-          if ($binEntries.Count -ne 1 -or $binEntries[0].Name -ne 'infinite-sidecar.exe') { throw 'archive must not bundle helper binaries' }
-          $installDir = Join-Path $env:RUNNER_TEMP ("plugin-install-" + [guid]::NewGuid().ToString('N'))
-          powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'plugin\install-release.ps1') -Archive $zip -Checksum $shaFile -InstallDir $installDir -SkipOpenCode -SkipRegister -SkipTerminal -SkipShortcuts -Smoke
-          if ($LASTEXITCODE -ne 0) { throw "installer smoke test failed with exit code $LASTEXITCODE" }
-
-      - name: Upload Windows x64 assets
-        uses: actions/upload-artifact@v4
-        with:
-          name: plugin-windows-x64
-          path: dist/release/*
-          if-no-files-found: error
-
   publish:
     if: startsWith(github.ref, 'refs/tags/plugin-v')
-    needs: [linux-x64, windows-x64]
+    needs: [linux-x64]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -204,19 +128,7 @@ jobs:
           python3 - "$version" "$GITHUB_REPOSITORY" > "$notes" <<'PY'
           import sys
           version, repo = sys.argv[1], sys.argv[2]
-          print(rf"""Windows x64 and Linux x86_64 installers for OpenCode Infinite plugin v{version}.
-
-          Windows x64 (PowerShell, no administrator rights required):
-
-          ```powershell
-          powershell -NoProfile -ExecutionPolicy Bypass -Command "iwr https://raw.githubusercontent.com/{repo}/main/plugin/install-release.ps1 -UseBasicParsing -OutFile $env:TEMP\opencode-infinite-install.ps1; & $env:TEMP\opencode-infinite-install.ps1 -Run"
-          ```
-
-          The Windows installer verifies the ZIP SHA-256, installs the official standalone OpenCode CLI when it is missing, downloads Tor and Psiphon from their official sources with checksum verification (WARP is built into the sidecar), keeps existing Infinite settings and OpenCode configuration, and offers to install kitty (win-kitty, the unofficial native Windows 11 port by ecstra, GPLv3) for the terminal. Start menu and Desktop shortcuts open OpenCode in kitty, or in the console fallback when kitty is not installed. Tor and Psiphon are not bundled in the plugin archive; no external wireproxy binary is used.
-
-          Start menu shortcut: open "OpenCode Infinite" after installing.
-
-          Linux x86_64:
+          print(rf"""Linux x86_64 installer for OpenCode Infinite plugin v{version} (Windows and macOS releases are discontinued in this fork).
 
           ```bash
           curl -fsSL -o /tmp/opencode-infinite-install.sh https://raw.githubusercontent.com/{repo}/main/plugin/install-release.sh && bash /tmp/opencode-infinite-install.sh --run
@@ -224,7 +136,9 @@ jobs:
 
           The Linux installer verifies the plugin archive SHA-256, installs OpenCode with its official installer when it is missing, and downloads Tor and Psiphon from their official sources with checksum verification (WARP is built into the sidecar). Tor and Psiphon are not bundled in the plugin archive. Existing Infinite settings and OpenCode configuration are preserved.
 
-          Credits: OpenCode Infinite was originally created by jeko (jeko1107): https://gitlab.com/jekooo/opencode-infinite. Upstream contributors include Richard-NDC and S1lent. This plugin fork is maintained by Udder664 and is developed with AI assistance (OpenCode coding agents); the original author is not responsible for changes made in this fork. The Windows installer uses kitty (win-kitty, https://github.com/ecstra/win-kitty), an unofficial native Windows 11 port by ecstra of kitty by Kovid Goyal (GPLv3); the kitty installer is downloaded from its official GitHub release with SHA-256 verification, not bundled.""")
+          Default configuration (fresh installs): Mode Auto with early WARP -> Psiphon -> Tor -> Lantern failover, bounded rotation (no infinite IP hunt), direct fallback when no route connects, session ID rewrite off, warmup probes off, and a validated HTTP proxy list ready in Custom proxies. Run `./install.sh --uninstall` to remove the plugin and clear transient engine state, or add `--purge` to also remove settings and AGENTS.md data.
+
+          Credits: OpenCode Infinite was originally created by jeko (jeko1107): https://gitlab.com/jekooo/opencode-infinite. Upstream contributors include Richard-NDC and S1lent. This plugin fork is maintained by Udder664 and is developed with AI assistance (OpenCode coding agents); the original author is not responsible for changes made in this fork.""")
           PY
           gh release create "$RELEASE_TAG" dist/release/* \
             --repo "$GITHUB_REPOSITORY" \

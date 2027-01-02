@@ -12,13 +12,17 @@
 #      can be resolved, otherwise a pinned checksum-verified fallback) and replaced atomically.
 #      WARP is built into the sidecar and needs no external binary.
 #   4. stages the Auto JB presets from ../agents,
-#   5. creates the default infinite.json when it does not exist yet (Mode Auto, WARP -> Psiphon
-#      -> Tor -> Lantern, 20 attempts, rotate until it works, auto-resume goal),
+#   5. creates the default infinite.json when it does not exist yet: Mode Auto with early
+#      WARP->Psiphon->Tor->Lantern failover, 20 attempts, bounded rotation (no infinite IP
+#      hunt), auto-resume goal, fail-closed off (direct fallback instead of stalling),
+#      session ID rewrite off, warmup probes off, and a validated HTTP proxy list ready
+#      for /infinite proxy,
 #   6. adds this plugin folder to the global opencode.json without touching any other setting,
 #   7. with --run, starts `opencode`; with --smoke, checks the local sidecar control API first.
-#   8. with --uninstall, stops the sidecar, removes the plugin entry from opencode.json and
-#      deletes the installed plugin folder; --purge also removes state and AGENTS.md data.
-#      The source folder that holds this script is never deleted.
+#   8. with --uninstall, stops the sidecar, removes the plugin entry from opencode.json,
+#      deletes the installed plugin folder and clears transient engine state (pending
+#      resumes, WARP profile/status caches); --purge also removes all state and AGENTS.md
+#      data. The source folder that holds this script is never deleted.
 #
 # Usage:
 #   bash plugin/install.sh [--run] [--smoke] [--skip-build] [--skip-register] [--update-helpers]
@@ -218,6 +222,23 @@ uninstallPlugin() {
     step "Removed installed plugin folder: $installRoot"
   else
     warn "installed plugin folder not found: $installRoot"
+  fi
+
+  # Clear transient v1.3.0 engine state so a reinstall cannot resume stale pending sessions
+  # or reuse a cached WARP profile/registration cooldown. User settings (infinite.json,
+  # credential vault) are kept unless --purge is passed.
+  if [ -n "$stateDir" ] && [ "$stateDir" != "/" ] && [ "$stateDir" != "$HOME" ] && [ -d "$stateDir" ]; then
+    local transient=""
+    for name in pending-resumes.json recent-status.json warp.json warp.conf warp.log \
+                warp-direct.json warp-direct.conf warp-direct.log infinite-limit-events.json; do
+      if [ -e "$stateDir/$name" ]; then
+        rm -f -- "$stateDir/$name"
+        transient="$transient $name"
+      fi
+    done
+    if [ -n "$transient" ]; then
+      step "Cleared transient engine state:${transient}"
+    fi
   fi
 
   if [ "$purge" = 1 ]; then
@@ -556,10 +577,10 @@ seedDefaultConfig() {
   local tmp="$stateDir/.infinite.json.$$"
   cat > "$tmp" <<'JSON'
 {
-  "mode": "WARP",
+  "mode": "AUTO",
   "proxy": null,
   "socksCurrent": null,
-  "custom": null,
+  "custom": "http://1.10.248.249:80 http://128.199.202.122:8080 http://1.4.141.44:80 http://177.234.217.46:999 http://181.10.138.226:8083 http://181.188.203.40:999 http://185.186.143.190:9001 http://190.60.55.61:8080 http://194.182.178.90:3128 http://201.7.31.179:8080 http://45.198.20.246:8080 http://92.39.129.50:1256 http://98.94.14.234:52582",
   "auto": true,
   "country": "",
   "attempts": 20,
@@ -574,14 +595,15 @@ seedDefaultConfig() {
   "warpStable": false,
   "failClosed": false,
   "chainProxiesViaWarp": false,
-  "rotateForever": true,
-  "autoResumeGoal": true
+  "rotateForever": false,
+  "autoResumeGoal": true,
+  "sessionIdentityRewrite": false
 }
 JSON
   chmod 600 "$tmp"
   # Hard-link into place so an existing settings file can never be overwritten here.
   if ln "$tmp" "$target" 2>/dev/null; then
-    step "Seeded default Infinite settings: $target (Mode Auto: built-in WARP -> Psiphon -> Tor -> Lantern)"
+    step "Seeded default Infinite settings: $target (Auto failover WARP -> Psiphon -> Tor -> Lantern, bounded rotation, direct fallback, 13 validated proxy fallbacks)"
   else
     step "Keeping existing Infinite settings: $target"
   fi

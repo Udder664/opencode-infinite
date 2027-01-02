@@ -2,14 +2,15 @@
 // Signs the fork's plugin update manifest with the offline release key.
 //
 // Usage:
-//   node plugin/scripts/sign-update.mjs --windows <opencode-infinite-plugin-x.y.z-windows-x64.zip> \
-//     --linux <opencode-infinite-plugin-x.y.z-linux-x64.tar.gz> [--version x.y.z] [--key key.pem]
+//   node plugin/scripts/sign-update.mjs --linux <opencode-infinite-plugin-x.y.z-linux-x64.tar.gz> \
+//     [--windows <opencode-infinite-plugin-x.y.z-windows-x64.zip>] [--version x.y.z] [--key key.pem]
 //
 // The private key is read from --key <pem>, OPENCODE_INFINITE_RELEASE_KEY (path), or
 // ~/.config/opencode-infinite/plugin-release-key.pem. It must never be committed to this repo.
 // Writes plugin-update.json and plugin-update.json.sig at the repository root (or --out).
 //
-// The manifest lists both published platform archives; updaters pick their own platform entry.
+// The manifest lists the published platform archives (Linux only in this fork); updaters pick
+// their own platform entry and offer no update when their platform is absent.
 
 import { createHash, createPrivateKey, createPublicKey, sign } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -38,8 +39,8 @@ function parseArgs(argv) {
 const args = parseArgs(process.argv.slice(2));
 const windowsPath = args.windows || args.zip;
 const linuxPath = args.linux;
-if (!windowsPath || !linuxPath) {
-    console.error("usage: node plugin/scripts/sign-update.mjs --windows <windows-x64.zip> --linux <linux-x64.tar.gz> [--version x.y.z] [--key key.pem] [--out plugin-update.json]");
+if (!linuxPath) {
+    console.error("usage: node plugin/scripts/sign-update.mjs --linux <linux-x64.tar.gz> [--windows <windows-x64.zip>] [--version x.y.z] [--key key.pem] [--out plugin-update.json]");
     process.exit(2);
 }
 
@@ -74,7 +75,7 @@ const names = {
 };
 const archives = {};
 for (const [platform, filePath, wantName] of [
-    ["windows-x64", resolve(windowsPath), names["windows-x64"]],
+    ...(windowsPath ? [["windows-x64", resolve(windowsPath), names["windows-x64"]]] : []),
     ["linux-x64", resolve(linuxPath), names["linux-x64"]],
 ]) {
     if (!existsSync(filePath)) throw new Error(`archive not found: ${filePath}`);

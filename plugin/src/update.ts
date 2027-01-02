@@ -21,7 +21,7 @@ import {
 
 // Installed plugin version. Mirrors plugin/package.json "version" and gui/update.js VERSION;
 // bump all three together when publishing a release.
-export const VERSION = "0.9.4"
+export const VERSION = "0.9.5"
 
 export const FORK_REPO = "Udder664/opencode-infinite"
 export const MANIFEST_URL =
@@ -54,7 +54,8 @@ export const MAX_SIGNATURE_BYTES = 2048
 const MAX_ARCHIVE_BYTES = 128 * 1024 * 1024
 const MAX_RELEASE_NOTES_BYTES = 64 * 1024
 
-export const PLATFORMS = ["windows-x64", "linux-x64"] as const
+// Linux-only fork release feed: Windows and macOS builds are no longer published.
+export const PLATFORMS = ["linux-x64"] as const
 export type PlatformTag = (typeof PLATFORMS)[number]
 
 export type ArchiveEntry = {
@@ -301,6 +302,15 @@ export async function checkForUpdate(
       return { ok: true, available: false, currentVersion: current, latestVersion: manifest.version }
     }
     const entry = manifest.archives[platform]
+    if (!entry) {
+      // No release is published for this platform: never offer a broken update.
+      return {
+        ok: true,
+        available: false,
+        currentVersion: current,
+        latestVersion: manifest.version,
+      }
+    }
     return {
       ok: true,
       available: true,

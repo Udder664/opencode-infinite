@@ -70,7 +70,7 @@ function statTile(ui, key, label, value, hint) {
 }
 
 const ROUTE_INFO = {
-    AUTO: ["Auto", "Tries WARP, Psiphon, Tor and Lantern in order; moves on when a route runs out of clean IPs."],
+    AUTO: ["Auto", "Tries WARP, public proxies and Tor in order; moves on when a route runs out of clean IPs."],
     WARP: ["WARP", "Cloudflare WARP tunnel, built into OpenCode."],
     TOR: ["Tor", "Tor network. Changes exit node on rotation."],
     PROXY: ["Proxy", "Your proxy list, or the free list when empty."],
@@ -163,7 +163,7 @@ function diagnosticsText(state, look) {
     } else {
         lines.push("sidecar: not answering on 127.0.0.1:18130");
     }
-    lines.push(`options: auto=${o.auto !== false} attempts=${o.attempts ?? 15} country=${o.country || "(any)"} warpStable=${!!o.warpStable} failClosed=${!!o.failClosed} chainProxiesViaWarp=${!!o.chainProxiesViaWarp} rotateForever=${!!o.rotateForever} autoResumeGoal=${!!o.autoResumeGoal}`);
+    lines.push(`options: auto=${o.auto !== false} autoRoute=${!!o.autoRoute} attempts=${o.attempts ?? 15} country=${o.country || "(any)"} warpStable=${!!o.warpStable} failClosed=${!!o.failClosed} chainProxiesViaWarp=${!!o.chainProxiesViaWarp} rotateForever=${!!o.rotateForever} autoResumeGoal=${!!o.autoResumeGoal} sessionIdentityRewrite=${o.sessionIdentityRewrite === true}`);
     lines.push(`look: showAllModes=${!!look.showAllModes} verboseStatus=${!!look.verboseStatus} winDictation=${!!look.winDictation}`);
     if (state.diagnostics) {
         lines.push("--- engine log ---");
@@ -877,13 +877,6 @@ function renderTokens(view, env) {
               });
           })
         : [ui.text("No exit history yet.", { size: 12, color: tc(ui, "weak") })];
-
-    const limitEvents = t && Array.isArray(t.limitEvents) ? t.limitEvents : [];
-    const limitLines = limitEvents.length
-        ? limitEvents.slice(-8).reverse().map((e, i) =>
-              ui.text(fmt.limitEventLine(e), { key: `inf-tk-limit-${i}`, size: 12, color: e.recoveredAt ? tc(ui, "weak") : tc(ui, "warning"), wrap: true }),
-          )
-        : [ui.text("No limit events recorded yet.", { size: 12, color: tc(ui, "weak") })];
 
     const summary = t
         ? [

@@ -7,7 +7,7 @@
 // signed manifest and only then runs the installer from inside that verified archive.
 // CommonJS: required by gui/init.js and gui/settings.js.
 
-const VERSION = "0.9.4";
+const VERSION = "0.9.5";
 const FORK_REPO = "Udder664/opencode-infinite";
 const MANIFEST_URL = "https://raw.githubusercontent.com/" + FORK_REPO + "/main/plugin-update.json";
 const SIGNATURE_URL = "https://raw.githubusercontent.com/" + FORK_REPO + "/main/plugin-update.json.sig";
@@ -126,7 +126,8 @@ function sha256Hex(text) {
     return hex;
 }
 
-const PLATFORMS = ["windows-x64", "linux-x64"];
+// Linux-only fork release feed: Windows and macOS builds are no longer published.
+const PLATFORMS = ["linux-x64"];
 
 function archiveName(version, platform) {
     if (platform === "windows-x64") return `opencode-infinite-plugin-${version}-windows-x64.zip`;
@@ -361,6 +362,15 @@ async function checkForUpdate(http, currentVersion, platform) {
             };
         }
         const entry = manifest.archives[tag];
+        if (!entry) {
+            // No release is published for this platform: never offer a broken update.
+            return {
+                ok: true,
+                available: false,
+                currentVersion: current,
+                latestVersion: manifest.version,
+            };
+        }
         return {
             ok: true,
             available: true,

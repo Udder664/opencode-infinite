@@ -160,8 +160,10 @@ then runs `plugin/install.sh --skip-build`, which:
   source cannot be resolved); these helpers are not bundled in the plugin archive, so a plugin
   release does not need to be republished when a helper updates,
 - creates `~/.config/opencode-infinite-plugin/infinite.json` with the default Infinite settings
-  (Mode Auto: built-in WARP -> Psiphon -> Tor -> Lantern, 20 attempts, rotate until it works,
-  auto-resume goal) only when no settings file exists yet; existing settings are preserved,
+  (Mode Auto: WARP -> Psiphon -> Tor -> Lantern early failover, 20 attempts, bounded rotation with
+  no infinite IP hunt, direct fallback, session ID rewrite off, warmup probes off, auto-resume
+  goal, and 13 validated HTTP proxies in Custom proxies) only when no settings file exists yet;
+  existing settings are preserved,
 - registers the plugin in `~/.config/opencode/opencode.json` and replaces an older repo-path
   registration of this plugin instead of duplicating it.
 
@@ -179,9 +181,11 @@ bash ~/.local/share/opencode-infinite-plugin/plugin/install.sh --uninstall
 ```
 
 `--uninstall` stops the running sidecar, removes the plugin entry from
-`~/.config/opencode/opencode.json` (backup: `opencode.json.bak-opencode-infinite-uninstall`) and
-deletes the installed plugin folder. State (`~/.config/opencode-infinite-plugin`) and Auto JB
-AGENTS.md data (`~/.local/share/opencode/agents-md`) are kept; add `--purge` to remove them too.
+`~/.config/opencode/opencode.json` (backup: `opencode.json.bak-opencode-infinite-uninstall`),
+deletes the installed plugin folder and clears transient engine state (`pending-resumes.json`,
+recent status, WARP profiles/cooldowns, limit events). Settings (`infinite.json`), the credential
+vault and Auto JB AGENTS.md data (`~/.local/share/opencode/agents-md`) are kept; add `--purge` to
+remove them too.
 `install-release.sh --uninstall [--purge]` does the same and respects `--dir`. OpenCode itself, its
 config providers and other plugins, existing backups and the source folder are not touched.
 Restart OpenCode afterwards.
@@ -280,8 +284,8 @@ release is announced by the signed `plugin-update.json` manifest on this fork's 
 **Update available** control appears to its right. The manifest is verified against the RSA-3072
 public key compiled into `gui/update.js`; a missing or invalid signature hides the control. Clicking
 it opens a **Plugin update** dialog with the release notes from the GitHub Releases API; its
-Install button starts a fixed updater job — PowerShell on Windows, POSIX `sh` on Linux — that
-downloads the matching fork release archive (`windows-x64.zip` or `linux-x64.tar.gz`) from GitHub
+Install button starts a fixed POSIX `sh` updater job on Linux that downloads the fork release
+archive (`linux-x64.tar.gz`) from GitHub
 Releases, verifies its SHA-256 against the signed per-platform manifest, stages the release in
 `versions\<version>` under the install folder (`%LOCALAPPDATA%\Programs\opencode-infinite-plugin`
 on Windows, `${XDG_DATA_HOME:-~/.local/share}/opencode-infinite-plugin` on Unix), copies existing
@@ -299,7 +303,8 @@ release exists. `/infinite update` (or the **Infinite: check for updates** palet
 Install action that launches the same fixed updater job. Verification lives in `src/update.ts`
 (node:crypto, same embedded RSA-3072 key and URLs as `gui/update.js`; keep the two in sync).
 Restart OpenCode after installing, exactly as with Desktop. Prebuilt updater archives are published
-for Windows x64 and Linux x64; macOS updates manually.
+for Linux x86_64 only; Windows and macOS releases are discontinued in this fork (no updates
+offered there).
 
 > **Upgrading from ≤ 0.8.0 or from an upstream build:** those builds do not verify this fork's
 > manifest/key, so the in-app updater will not offer the fork build. Update manually **once** with
@@ -519,8 +524,8 @@ when the host instruction loader already includes the same file.
   a `continue` that produced output is never reverted. The engine waits for the session to go idle
   and retries `revert/stage` on HTTP 409 so cleanup is not skipped while the session is active.
 - Win+H dictation is triggered through `Process.RunAsync` (`keybd_event`), so it needs Windows.
-- The signed in-app updater publishes archives for Windows x64 and Linux x64 only; macOS uses the
-  source archive and updates manually.
+- The signed in-app updater publishes Linux x86_64 archives only; Windows and macOS releases are
+  discontinued in this fork and no updates are offered on those platforms.
 - OpenCode Rune 2.67.0 reads its look file at launch only; see the wallpaper section above.
 
 ## License

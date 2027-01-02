@@ -209,6 +209,22 @@ PY
     warn "installed plugin folder not found: $installDir"
   fi
 
+  # Clear transient engine state (pending resumes, WARP profiles/cooldowns, limit events) so a
+  # reinstall starts clean; keep infinite.json and the credential vault unless --purge is passed.
+  if [ -n "$stateDir" ] && [ "$stateDir" != "/" ] && [ "$stateDir" != "$HOME" ] && [ -d "$stateDir" ]; then
+    transient=""
+    for name in pending-resumes.json recent-status.json warp.json warp.conf warp.log \
+                warp-direct.json warp-direct.conf warp-direct.log infinite-limit-events.json; do
+      if [ -e "$stateDir/$name" ]; then
+        rm -f -- "$stateDir/$name"
+        transient="$transient $name"
+      fi
+    done
+    if [ -n "$transient" ]; then
+      step "Cleared transient engine state:${transient}"
+    fi
+  fi
+
   if [ "$purge" = 1 ]; then
     if [ -n "$stateDir" ] && [ "$stateDir" != "/" ] && [ "$stateDir" != "$HOME" ] && [ -e "$stateDir" ]; then
       rm -rf -- "$stateDir"
