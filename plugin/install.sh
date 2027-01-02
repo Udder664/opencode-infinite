@@ -1,385 +1,769 @@
-#!/bin/sh
-# Installs the OpenCode Infinite plugin from this folder (Linux/macOS):
+#!/usr/bin/env bash
+# Installs the OpenCode Infinite plugin from this folder on Linux or macOS:
 #
-#   1. builds the Rust sidecar into plugin/sidecar/bin (uses cargo), unless
-#      --skip-build is given and a prebuilt infinite-sidecar is already staged,
-#   2. stages wireproxy (per-OS/arch, verified) and tor (system, Rune bundle or
-#      the Tor Project expert bundle, verified) beside it; psiphon is skipped
-#      with a warning on Unix (the pinned helper is Windows-only),
-#   3. copies the agents/ presets next to the sidecar,
-#   4. registers this plugin folder in opencode.json without touching any
-#      other setting (backup: opencode.json.bak-<timestamp>),
-#   5. with --smoke, checks the local sidecar control API; with --run, starts
-#      opencode afterwards.
+# OpenCode Infinite - original project by jeko (jeko1107): https://gitlab.com/jekooo/opencode-infinite
+# This plugin fork is maintained by Udder664 with AI assistance (OpenCode coding agents); the
+# original author is not responsible for changes made in this fork.
+#
+#   1. builds the Rust sidecar into plugin/sidecar/bin (uses cargo, skipped with --skip-build),
+#   2. builds the DeepAI native addon (deepai_machine_rs.node) with cargo when building,
+#   3. stages the Psiphon core (Linux x86_64) and the Tor Expert Bundle (with GeoIP data) beside
+#      the sidecar; each helper is downloaded from its official source (latest release when it
+#      can be resolved, otherwise a pinned checksum-verified fallback) and replaced atomically.
+#      WARP is built into the sidecar and needs no external binary.
+#   4. stages the Auto JB presets from ../agents,
+#   5. creates the default infinite.json when it does not exist yet: Mode Auto with early
+#      WARP->Psiphon->Tor->Lantern failover, 20 attempts, bounded rotation (no infinite IP
+#      hunt), auto-resume goal, fail-closed off (direct fallback instead of stalling),
+#      session ID rewrite off, warmup probes off, and a validated HTTP proxy list ready
+#      for /infinite proxy,
+#   6. adds this plugin folder to the global opencode.json without touching any other setting,
+#   7. with --run, starts `opencode`; with --smoke, checks the local sidecar control API first.
+#   8. with --uninstall, stops the sidecar, removes the plugin entry from opencode.json,
+#      deletes the installed plugin folder and clears transient engine state (pending
+#      resumes, WARP profile/status caches); --purge also removes all state and AGENTS.md
+#      data. The source folder that holds this script is never deleted.
 #
 # Usage:
-#   sh plugin/install.sh [--run] [--smoke] [--skip-build] [--skip-register]
-#
-# Unix install layout (one convention, also used by install-release.sh and the
-# shell updater): ${XDG_DATA_HOME:-~/.local/share}/opencode-infinite-plugin.
-set -eu
+#   bash plugin/install.sh [--run] [--smoke] [--skip-build] [--skip-register] [--update-helpers]
+#   bash plugin/install.sh --uninstall [--purge]
+set -euo pipefail
 
-plugin_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-sidecar_dir="$plugin_dir/sidecar"
-bin_dir="$sidecar_dir/bin"
-
-run=0
+pluginDir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+sidecarDir="$pluginDir/sidecar"
+binDir="$sidecarDir/bin"
+config="${OPENCODE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/opencode/opencode.json}"
+runOpenCode=0
 smoke=0
-skip_build=0
-skip_register=0
+skipBuild=0
+skipRegister=0
+updateHelpers=0
+uninstall=0
+purge=0
+
+usage() {
+  awk 'NR > 1 { if ($0 == "set -euo pipefail") exit; sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"
+}
+
 for arg in "$@"; do
-    case "$arg" in
-        --run) run=1 ;;
-        --smoke) smoke=1 ;;
-        --skip-build) skip_build=1 ;;
-        --skip-register) skip_register=1 ;;
-        *) echo "unknown argument: $arg" >&2; exit 2 ;;
-    esac
+  case "$arg" in
+    --run) runOpenCode=1 ;;
+    --smoke) smoke=1 ;;
+    --skip-build) skipBuild=1 ;;
+    --skip-register) skipRegister=1 ;;
+    --update-helpers) updateHelpers=1 ;;
+    --uninstall) uninstall=1 ;;
+    --purge) purge=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "unknown option: $arg (try --help)" >&2; exit 2 ;;
+  esac
 done
 
-os=$(uname -s)
-arch_raw=$(uname -m)
+step() { printf '\033[36m==> %s\033[0m\n' "$*"; }
+warn() { printf 'warning: %s\n' "$*" >&2; }
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+if [ "$purge" = 1 ] && [ "$uninstall" = 0 ]; then
+  die '--purge needs --uninstall'
+fi
+
+os="$(uname -s)"
 case "$os" in
-    Linux) ;;
-    Darwin) ;;
-    *) echo "install.sh supports Linux and macOS only (got: $os); use install.ps1 on Windows" >&2; exit 1 ;;
-esac
-case "$arch_raw" in
-    x86_64|amd64) arch=x64 ;;
-    arm64|aarch64) arch=arm64 ;;
-    *) echo "unsupported architecture: $arch_raw" >&2; exit 1 ;;
+  Linux|Darwin) ;;
+  *) die "install.sh supports Linux and macOS only (got: $os); use install.ps1 on Windows" ;;
 esac
 
-mkdir -p "$bin_dir"
-
-step() { printf '==> %s\n' "$1"; }
-warn() { printf 'WARNING: %s\n' "$1" >&2; }
-
-first_existing() {
-    for candidate in "$@"; do
-        if [ -n "$candidate" ] && [ -f "$candidate" ]; then
-            printf '%s\n' "$candidate"
-            return 0
-        fi
-    done
-    return 1
+sha256Of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
 }
 
-sha256_of() {
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1" | cut -d' ' -f1
-    else
-        shasum -a 256 "$1" | cut -d' ' -f1
-    fi
+# API calls get the optional token so private mirrors and higher rate limits work. Public
+# helper downloads remain token-free.
+githubCurl() {
+  local token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+  if [ -n "$token" ]; then
+    curl -fsSL -H "Accept: application/vnd.github+json" -H "Authorization: Bearer $token" "$@"
+  else
+    curl -fsSL -H "Accept: application/vnd.github+json" "$@"
+  fi
 }
 
-download() {
-    # download <url> <dest>
-    curl -fsSL --retry 3 -o "$2" "$1"
+# Replace a binary in one rename so a running sidecar or helper keeps its old inode
+# instead of failing with "Text file busy" while the installer upgrades it.
+replaceFile() {
+  local src="$1" dest="$2" mode="${3:-755}" tmp
+  tmp="${dest}.new.$$"
+  install -m "$mode" "$src" "$tmp"
+  mv -f "$tmp" "$dest"
 }
 
-tmpdir_work=$(mktemp -d "${TMPDIR:-/tmp}/oc-infinite-install-XXXXXX")
-trap 'rm -rf "$tmpdir_work"' EXIT
+# Stop any running sidecar after the new files are staged so the next OpenCode launch loads
+# the installed build. Linux /proc is used so lsof/pkill are not required.
+stopRunningSidecar() {
+  local stopped
+  stopped="$(python3 - <<'PY'
+import os, signal, time
 
-# --- wireproxy -------------------------------------------------------------
-# The engine looks for these names (warp.rs warp_tunnel_path), so the staged
-# file must carry exactly this name: wireproxy-linux-<arch> / -darwin-<arch>.
-install_wireproxy() {
-    if [ "$os" = "Linux" ]; then
-        target="$bin_dir/wireproxy-linux-$arch"
-        gh_arch="$arch"
-        [ "$arch" = "x64" ] && gh_arch=amd64
-        asset="wireproxy_linux_${gh_arch}.tar.gz"
-        want="370e00bd2167960d1ecd1c3c1439715bbaa94a0a110a2040468670c9af6021b6"
-        [ "$arch" = "x64" ] && want="e88c1d090740373fc606c1bafd81d9a5eadc642cce5667616e20e9d7a444f51c"
-    else
-        target="$bin_dir/wireproxy-darwin-$arch"
-        gh_arch="$arch"
-        [ "$arch" = "x64" ] && gh_arch=amd64
-        asset="wireproxy_darwin_${gh_arch}.tar.gz"
-        [ "$arch" = "arm64" ] && want="28d34342c48c309b628d9c06ab4efc05b82fba49821f360605c02139c02547a5"
-        [ "$arch" = "x64" ] && want="5d89742a0f381d9508d3ad828a0d300dceee24fa49015427eaff42a23f7a50bd"
-    fi
-    if [ -x "$target" ]; then return 0; fi
-
-    found=$(first_existing \
-        "$(command -v wireproxy 2>/dev/null || true)" \
-        "$HOME/.local/share/rune-opencode-portable" \
-        "$HOME/Library/Application Support/OpenCode Rune/resources/bin/wireproxy" \
-        "$HOME/.local/share/OpenCode Rune/resources/bin/wireproxy" \
-        "/Applications/OpenCode Rune.app/Contents/Resources/bin/wireproxy" || true)
-    if [ -n "$found" ]; then
-        step "Staging wireproxy from $found"
-        cp "$found" "$target"
-        chmod +x "$target"
-        return 0
-    fi
-
-    step "Downloading wireproxy 1.1.3 (verified)"
-    url="https://github.com/windtf/wireproxy/releases/download/v1.1.3/$asset"
-    archive="$tmpdir_work/$asset"
-    download "$url" "$archive"
-    have=$(sha256_of "$archive")
-    if [ "$have" != "$want" ]; then
-        echo "wireproxy archive checksum mismatch: $have (want $want)" >&2
-        exit 1
-    fi
-    tar -xzf "$archive" -C "$bin_dir" wireproxy
-    mv "$bin_dir/wireproxy" "$target"
-    chmod +x "$target"
-}
-
-# --- tor -------------------------------------------------------------------
-install_tor() {
-    target="$bin_dir/tor"
-    if [ -x "$target" ]; then return 0; fi
-
-    found=$(first_existing \
-        "$(command -v tor 2>/dev/null || true)" \
-        "$HOME/.local/share/rune-opencode-portable/resources/tor/Tor/tor" \
-        "$HOME/.local/share/rune-opencode-portable" \
-        "$HOME/Library/Application Support/OpenCode Rune/resources/tor/Tor/tor" \
-        "/Applications/OpenCode Rune.app/Contents/Resources/tor/Tor/tor" || true)
-    if [ -n "$found" ]; then
-        step "Staging Tor from $found"
-        cp "$found" "$target"
-        chmod +x "$target"
-        return 0
-    fi
-
-    # Tor Project expert bundles: macOS/Apple Silicon has no published bundle
-    # under torballs for aarch64 in every release; fall through with a clear
-    # message instead of guessing an asset name.
-    case "$os-$arch" in
-        Linux-x64) bundle_arch=x86_64 ;;
-        Linux-arm64) bundle_arch=aarch64 ;;
-        Darwin-x64) bundle_arch=x86_64 ;;
-        Darwin-arm64)
-            step "No Tor expert bundle for macOS arm64; install Tor from your package manager (brew install tor) and re-run"
-            warn "tor not staged; the Tor mode needs a tor binary on PATH or in sidecar/bin"
-            return 0
-            ;;
-        *) warn "no Tor expert bundle mapping for $os-$arch; skipping Tor staging"; return 0 ;;
-    esac
-    case "$os" in
-        Linux) os_tag=linux ;;
-        Darwin) os_tag=macos ;;
-    esac
-
-    step 'Downloading the latest Tor Expert Bundle (checksum from sha256sums-signed-build.txt)'
-    index=$(curl -fsSL --max-time 60 https://dist.torproject.org/torbrowser/)
-    latest=$(printf '%s\n' "$index" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?/' | tr -d '/' | sort -V | tail -n 1)
-    [ -n "$latest" ] || { echo "could not read the Tor Expert Bundle version list" >&2; exit 1; }
-    name="tor-expert-bundle-${os_tag}-${bundle_arch}-${latest}.tar.gz"
-    base="https://dist.torproject.org/torbrowser/$latest"
-    sums=$(curl -fsSL --max-time 60 "$base/sha256sums-signed-build.txt")
-    want=$(printf '%s\n' "$sums" | grep -i "^[0-9a-f]\{64\}  *${name}\$" | cut -d' ' -f1 | tr '[:upper:]' '[:lower:]')
-    [ -n "$want" ] || { echo "no published checksum for $name" >&2; exit 1; }
-    archive="$tmpdir_work/$name"
-    download "$base/$name" "$archive"
-    have=$(sha256_of "$archive")
-    [ "$have" = "$want" ] || { echo "Tor archive checksum mismatch: $have" >&2; exit 1; }
-    mkdir -p "$tmpdir_work/tor"
-    tar -xzf "$archive" -C "$tmpdir_work/tor"
-    inner=$(find "$tmpdir_work/tor" -name tor -type f | head -n 1)
-    [ -n "$inner" ] || { echo "tor binary not found inside the expert bundle" >&2; exit 1; }
-    cp "$inner" "$target"
-    chmod +x "$target"
-}
-
-# --- psiphon ---------------------------------------------------------------
-# The pinned helper (Psiphon-Labs windows build) is Windows-only. On Unix the
-# PSIPHON mode simply has no helper; say so instead of failing silently.
-install_psiphon() {
-    if [ ! -e "$bin_dir/psiphon-tunnel-core" ]; then
-        warn "psiphon-tunnel-core is Windows-only and is not staged on $os; the PSIPHON mode will report it missing"
-    fi
-}
-
-# --- agents ----------------------------------------------------------------
-install_agents() {
-    source_dir=$(dirname -- "$plugin_dir")/agents
-    target="$bin_dir/agents"
-    [ -d "$source_dir" ] || return 0
-    mkdir -p "$target"
-    changed=0
-    for file in "$source_dir"/*.md; do
-        [ -f "$file" ] || continue
-        base=$(basename -- "$file")
-        dest="$target/$base"
-        if [ ! -f "$dest" ] || ! cmp -s "$file" "$dest"; then
-            cp "$file" "$dest"
-            changed=1
-        fi
-    done
-    # The installer owns this agents directory; drop presets removed upstream.
-    for stale in "$target"/*.md; do
-        [ -f "$stale" ] || continue
-        [ -f "$source_dir/$(basename -- "$stale")" ] || { rm -f "$stale"; changed=1; }
-    done
-    [ "$changed" = "1" ] && step "Staged Auto JB presets in $target"
-    return 0
-}
-
-# --- native addon ----------------------------------------------------------
-# deepai_machine_rs.node is a prebuilt Windows addon. Rebuilding it needs
-# infinite-core at ../../../opencode-app/crates/infinite-core, which main does
-# not carry, so on Unix this is a warning, never a silent success.
-check_native_addon() {
-    addon="$plugin_dir/native/deepai-machine-rs/deepai_machine_rs.node"
-    if [ ! -f "$addon" ]; then
-        warn "DeepAI native addon not found (expected $addon); DeepAI machine attestation will fall back to the JS shape"
-    else
-        warn "DeepAI native addon is the prebuilt Windows build; it will not load on $os — machine attestation falls back to the JS shape"
-    fi
-}
-
-# --- sidecar build ---------------------------------------------------------
-build_sidecar() {
-    binary="$bin_dir/infinite-sidecar"
-    if [ "$skip_build" = "1" ]; then
-        if [ ! -x "$binary" ]; then
-            echo "prebuilt infinite-sidecar missing in $bin_dir and --skip-build was given; build with cargo or use install-release.sh on a release that carries one for this OS" >&2
-            exit 1
-        fi
-        step "Using prebuilt sidecar in $bin_dir (--skip-build)"
-        return 0
-    fi
-    if ! command -v cargo >/dev/null 2>&1; then
-        echo "cargo not found. Install Rust (https://rustup.rs), or place a prebuilt infinite-sidecar for this OS in $bin_dir and use --skip-build." >&2
-        exit 1
-    fi
-    step 'Building the Rust sidecar (cargo build --release --locked)'
-    cargo build --release --locked --manifest-path "$sidecar_dir/Cargo.toml"
-    cp "$sidecar_dir/target/release/infinite-sidecar" "$binary"
-    chmod +x "$binary"
-}
-
-# --- registration ----------------------------------------------------------
-register_plugin() {
-    config="${OPENCODE_CONFIG:-$HOME/.config/opencode/opencode.json}"
-    config_dir=$(dirname -- "$config")
-    mkdir -p "$config_dir"
-    plugin_path=$(printf '%s' "$plugin_dir" | tr '\\' '/')
-    if [ -f "$config" ]; then
-        cp "$config" "$config.bak-$(date +%Y%m%d%H%M%S)"
-    fi
-    PLUGIN_PATH="$plugin_path" CONFIG_PATH="$config" python3 - <<'PY'
-import json, os, re, sys
-
-config = os.environ["CONFIG_PATH"]
-target = os.environ["PLUGIN_PATH"].rstrip("/")
-
-def is_infinite(entry):
-    if not isinstance(entry, str):
-        return False
-    norm = entry.replace("\\", "/").rstrip("/")
-    if re.search(r"/opencode-infinite-plugin/(plugin|versions/[^/]+/plugin)$", norm, re.I):
-        return True
-    toml = os.path.join(entry, "gui", "plugin.toml")
-    try:
-        with open(toml, encoding="utf-8") as fh:
-            return bool(re.search(r'(?m)^\s*id\s*=\s*"opencode-infinite"\s*$', fh.read()))
-    except OSError:
-        return False
-
-cfg = {}
-if os.path.exists(config):
-    with open(config, encoding="utf-8") as fh:
-        cfg = json.load(fh)
-entries = cfg.get("plugins") or []
-kept = []
-have = False
+pids = []
+try:
+    entries = os.listdir("/proc")
+except OSError:
+    entries = []
 for entry in entries:
-    if isinstance(entry, str):
-        norm = entry.replace("\\", "/").rstrip("/")
-        if norm.lower() == target.lower():
-            if not have:
-                kept.append(target)
-                have = True
-            continue
-        if is_infinite(entry):
-            continue
-    kept.append(entry)
-if not have:
-    kept.append(target)
+    if not entry.isdigit():
+        continue
+    pid = int(entry)
+    if pid == os.getpid():
+        continue
+    try:
+        exe = os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        continue
+    if exe.endswith(" (deleted)"):
+        exe = exe[:-10]
+    if os.path.basename(exe) == "infinite-sidecar":
+        pids.append(pid)
+
+for pid in pids:
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+deadline = time.time() + 3
+alive = list(pids)
+while alive and time.time() < deadline:
+    time.sleep(0.1)
+    alive = [pid for pid in alive if os.path.exists(f"/proc/{pid}")]
+for pid in alive:
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+print(" ".join(str(pid) for pid in pids))
+PY
+)"
+  if [ -n "$stopped" ]; then
+    step "Stopped running sidecar (pid: $stopped); the next OpenCode start will load the installed build"
+  fi
+}
+
+# Removes the plugin registration from opencode.json without touching other settings,
+# providers or plugins. A copy of opencode.json is saved once as
+# opencode.json.bak-opencode-infinite-uninstall.
+unregisterPlugin() {
+  CONFIG_FILE="$config" PLUGIN_PATH="$pluginDir" \
+    INSTALL_ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/opencode-infinite-plugin" python3 - <<'PY'
+import json, os, shutil, sys
+
+config = os.environ["CONFIG_FILE"]
+script_real = os.path.realpath(os.environ["PLUGIN_PATH"].rstrip("/"))
+install_real = os.path.realpath(os.environ["INSTALL_ROOT"].rstrip("/"))
+
+if not os.path.exists(config):
+    print(f"==> No OpenCode config found: {config}")
+    sys.exit(0)
+try:
+    with open(config, encoding="utf-8") as f:
+        cfg = json.load(f)
+except Exception as e:
+    sys.exit(f"cannot parse {config}: {e}")
+if not isinstance(cfg, dict):
+    sys.exit(f"{config} is not a JSON object")
+plugins = cfg.get("plugins") or []
+if not isinstance(plugins, list):
+    sys.exit(f"{config}: 'plugins' is not a list")
+
+def is_this_plugin(p):
+    if not isinstance(p, str) or not p:
+        return False
+    path = os.path.realpath(p)
+    if path == script_real or path == install_real or path.startswith(install_real + os.sep):
+        return True
+    try:
+        with open(os.path.join(p, "package.json"), encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return False
+    return isinstance(data, dict) and data.get("name") == "opencode-infinite-plugin"
+
+kept = [p for p in plugins if not is_this_plugin(p)]
+if len(kept) == len(plugins):
+    print(f"==> Plugin not registered in {config}")
+    sys.exit(0)
+
+backup = config + ".bak-opencode-infinite-uninstall"
+if not os.path.exists(backup):
+    shutil.copy2(config, backup)
 cfg["plugins"] = kept
-with open(config, "w", encoding="utf-8") as fh:
-    json.dump(cfg, fh, separators=(",", ":"))
-print("registered" if not have else "already-registered")
+with open(config, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, ensure_ascii=False, separators=(",", ":"))
+    f.write("\n")
+print(f"==> Removed plugin entry from {config} (backup: {backup})")
 PY
 }
 
-# --- smoke -----------------------------------------------------------------
-free_port() {
-    python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'
+uninstallPlugin() {
+  local installRoot="${XDG_DATA_HOME:-$HOME/.local/share}/opencode-infinite-plugin"
+  local stateDir="${INFINITE_STATE_DIR:-${HOME}/.config/opencode-infinite-plugin}"
+  local opencodeDataDir="${XDG_DATA_HOME:-$HOME/.local/share}/opencode"
+  local purged=0
+
+  command -v python3 >/dev/null 2>&1 || die "python3 is required to edit $config"
+
+  stopRunningSidecar
+  unregisterPlugin
+
+  if [ -n "$installRoot" ] && [ "$installRoot" != "/" ] && [ "$installRoot" != "$HOME" ] && [ -e "$installRoot" ]; then
+    rm -rf -- "$installRoot"
+    step "Removed installed plugin folder: $installRoot"
+  else
+    warn "installed plugin folder not found: $installRoot"
+  fi
+
+  # Clear transient v1.3.0 engine state so a reinstall cannot resume stale pending sessions
+  # or reuse a cached WARP profile/registration cooldown. User settings (infinite.json,
+  # credential vault) are kept unless --purge is passed.
+  if [ -n "$stateDir" ] && [ "$stateDir" != "/" ] && [ "$stateDir" != "$HOME" ] && [ -d "$stateDir" ]; then
+    local transient=""
+    for name in pending-resumes.json recent-status.json warp.json warp.conf warp.log \
+                warp-direct.json warp-direct.conf warp-direct.log infinite-limit-events.json; do
+      if [ -e "$stateDir/$name" ]; then
+        rm -f -- "$stateDir/$name"
+        transient="$transient $name"
+      fi
+    done
+    if [ -n "$transient" ]; then
+      step "Cleared transient engine state:${transient}"
+    fi
+  fi
+
+  if [ "$purge" = 1 ]; then
+    if [ -n "$stateDir" ] && [ "$stateDir" != "/" ] && [ "$stateDir" != "$HOME" ] && [ -e "$stateDir" ]; then
+      rm -rf -- "$stateDir"
+      purged=1
+      step "Removed plugin state: $stateDir"
+    fi
+    if [ -n "$opencodeDataDir" ] && [ "$opencodeDataDir" != "/" ] && [ "$opencodeDataDir" != "$HOME" ] && [ -e "$opencodeDataDir/agents-md.json" ]; then
+      rm -f -- "$opencodeDataDir/agents-md.json"
+      purged=1
+    fi
+    if [ -n "$opencodeDataDir" ] && [ "$opencodeDataDir" != "/" ] && [ "$opencodeDataDir" != "$HOME" ] && [ -e "$opencodeDataDir/agents-md" ]; then
+      rm -rf -- "$opencodeDataDir/agents-md"
+      purged=1
+    fi
+    if [ "$purged" = 1 ]; then
+      step "Removed state and Auto JB AGENTS.md data"
+    else
+      warn "no state or AGENTS.md data to remove"
+    fi
+  else
+    step "Kept settings and AGENTS.md data (use --purge to remove them too)"
+  fi
+
+  if [ "$pluginDir" != "$installRoot/plugin" ]; then
+    echo "Source folder not touched: $pluginDir"
+  fi
+
+  echo
+  echo 'OpenCode Infinite plugin uninstalled. Restart OpenCode to unload it.'
 }
 
-invoke_smoke() {
-    step 'Smoke test: starting sidecar with a temporary state directory'
-    smoke_dir=$(mktemp -d "${TMPDIR:-/tmp}/oc-infinite-smoke-XXXXXX")
-    port=$(free_port)
-    INFINITE_STATE_DIR="$smoke_dir" INFINITE_HOST_LOOK_DIR="$smoke_dir" INFINITE_CONTROL_PORT="$port" \
-        "$bin_dir/infinite-sidecar" >"$smoke_dir/sidecar.log" 2>&1 &
-    pid=$!
-    trap 'kill "$pid" 2>/dev/null || true; rm -rf "$smoke_dir"' EXIT
-    control="http://127.0.0.1:$port"
-    token=""
-    for _ in $(seq 1 40); do
-        if [ -f "$smoke_dir/control.token" ]; then
-            token=$(tr -d '[:space:]' < "$smoke_dir/control.token")
-            break
-        fi
-        sleep 0.25
-    done
-    status=""
-    for _ in $(seq 1 40); do
-        status=$(curl -fsS -H "Authorization: Bearer $token" "$control/status" 2>/dev/null || true)
-        [ -n "$status" ] && break
-        sleep 0.25
-    done
-    if [ -z "$status" ]; then
-        echo "smoke test failed; sidecar log:" >&2
-        cat "$smoke_dir/sidecar.log" >&2 || true
-        exit 1
+if [ "$uninstall" = 1 ]; then
+  uninstallPlugin
+  exit 0
+fi
+
+arch() {
+  case "$(uname -m)" in
+    x86_64|amd64) echo amd64 ;;
+    aarch64|arm64) echo arm64 ;;
+    *) die "unsupported architecture: $(uname -m)" ;;
+  esac
+}
+engineArch() {
+  case "$(uname -m)" in
+    x86_64|amd64) echo x64 ;;
+    aarch64|arm64) echo arm64 ;;
+    *) die "unsupported architecture: $(uname -m)" ;;
+  esac
+}
+
+installSidecar() {
+  local binary="$binDir/infinite-sidecar"
+  local needBuild=0
+  if [ ! -x "$binary" ]; then
+    needBuild=1
+  elif [ -n "$(find "$sidecarDir/src" "$sidecarDir/vendor" "$sidecarDir/Cargo.toml" "$sidecarDir/Cargo.lock" -newer "$binary" -print -quit 2>/dev/null)" ]; then
+    needBuild=1
+  fi
+  if [ "$needBuild" = 1 ] && [ "$skipBuild" = 0 ]; then
+    command -v cargo >/dev/null 2>&1 || die "cargo not found. Install Rust (https://rustup.rs), or place a prebuilt infinite-sidecar in plugin/sidecar/bin and use --skip-build."
+    step 'Building the Rust sidecar (cargo build --release --locked)'
+    cargo build --release --locked --manifest-path "$sidecarDir/Cargo.toml"
+    mkdir -p "$binDir"
+    replaceFile "$sidecarDir/target/release/infinite-sidecar" "$binary"
+  fi
+  [ -x "$binary" ] || die "sidecar binary missing: $binary"
+}
+
+installNativeAddon() {
+  local dir="$pluginDir/native/deepai-machine-rs"
+  local target="$dir/deepai_machine_rs.node"
+  [ -f "$dir/Cargo.toml" ] || return 0
+  local needBuild=0
+  if [ ! -f "$target" ]; then
+    needBuild=1
+  elif [ -n "$(find "$dir/src" "$dir/Cargo.toml" "$dir/Cargo.lock" "$dir/build.rs" -newer "$target" -print -quit 2>/dev/null)" ]; then
+    needBuild=1
+  fi
+  if [ "$needBuild" = 1 ]; then
+    if [ "$skipBuild" = 1 ]; then
+      if [ ! -f "$target" ]; then
+        echo 'warning: DeepAI native addon not built (--skip-build); DeepAI will use the fallback headers.' >&2
+      fi
+      return 0
     fi
-    # Anti-stale-binary guard (mirrors install.ps1): a legacy sidecar answers /status without
-    # this marker, and a rebuild that silently kept an old target/ artifact would pass while
-    # the plugin refuses to talk to it at runtime. Fail here, where the fix is obvious.
-    case "$status" in
-        *'"controlProtocol":2'*|*'"controlProtocol": 2'*) ;;
-        *)
-            echo "error: stale sidecar binary: $control/status does not report controlProtocol 2." >&2
-            echo "Rebuild without --skip-build, or replace $bin_dir/infinite-sidecar with the current release build." >&2
-            exit 1
-            ;;
-    esac
-    step "Smoke test OK: $status"
+    if ! command -v cargo >/dev/null 2>&1; then
+      echo 'warning: cargo not found; skipping the DeepAI native addon. DeepAI will use the fallback headers.' >&2
+      return 0
+    fi
+    step 'Building the DeepAI native addon (cargo build --release --locked)'
+    if ! cargo build --release --locked --manifest-path "$dir/Cargo.toml"; then
+      echo 'warning: DeepAI native addon build failed; DeepAI will use the fallback headers.' >&2
+      return 0
+    fi
+    local built="$dir/target/release/libdeepai_machine_rs.so"
+    if [ ! -f "$built" ]; then
+      echo "warning: DeepAI native addon artifact missing: $built" >&2
+      return 0
+    fi
+    replaceFile "$built" "$target"
+  fi
+  if command -v node >/dev/null 2>&1; then
+    if node -e 'const a=require(process.argv[1]); if (typeof a.headers!=="function"||typeof a.rotate!=="function") process.exit(1)' "$dir/index.cjs" >/dev/null 2>&1; then
+      step "DeepAI native addon ready: $target"
+    else
+      echo "warning: Node could not load the DeepAI native addon: $target" >&2
+    fi
+  else
+    step "DeepAI native addon ready: $target"
+  fi
+}
+
+installPsiphon() {
+  local target="$binDir/psiphon-tunnel-core"
+  if [ -x "$target" ] && [ "$updateHelpers" = 0 ]; then
+    step "Psiphon core found: $target"
+    return
+  fi
+  if [ "$os" != "Linux" ]; then
+    warn "the official Psiphon helper is Linux/Windows only and is not staged on $os; PSIPHON mode will report it missing. Set OPENCODE_PSIPHON_CORE to use another core binary."
+    return
+  fi
+  if [ "$(arch)" != amd64 ]; then
+    warn "the official Psiphon Linux core is x86_64 only; PSIPHON mode will be unavailable on $(uname -m). Set OPENCODE_PSIPHON_CORE to use another core binary."
+    return
+  fi
+  local tmp commit meta blob size url mode sum have
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' RETURN
+
+  # Psiphon publishes rolling binaries in a GitHub repository. Resolve the newest commit
+  # touching the Linux x86_64 core, then its git blob SHA-1 and size from the GitHub API so
+  # the downloaded ELF can be verified without pinning an ever-changing checksum here.
+  # If the API is unavailable, fall back to the pinned commit and SHA-256.
+  commit=""
+  commit="$(githubCurl -m 30 'https://api.github.com/repos/Psiphon-Labs/psiphon-tunnel-core-binaries/commits?path=linux/psiphon-tunnel-core-x86_64&per_page=1' 2>/dev/null | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+if isinstance(d, list) and d:
+    print(d[0].get("sha") or "")
+' 2>/dev/null || true)"
+  meta=""
+  if [ -n "$commit" ]; then
+    meta="$(githubCurl -m 30 "https://api.github.com/repos/Psiphon-Labs/psiphon-tunnel-core-binaries/contents/linux/psiphon-tunnel-core-x86_64?ref=${commit}" 2>/dev/null | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+if isinstance(d, dict):
+    print(d.get("sha") or "", d.get("size") or 0, d.get("download_url") or "", sep="\t")
+' 2>/dev/null || true)"
+  fi
+  blob=""
+  size=""
+  url=""
+  if [ -n "$meta" ]; then
+    IFS=$'\t' read -r blob size url <<<"$meta"
+  fi
+  mode=''
+  sum=''
+  if [ -n "$blob" ] && [ -n "$size" ] && [ -n "$url" ] && [ "$size" -gt 1000000 ] 2>/dev/null; then
+    mode='git-blob'
+    step "Downloading latest official psiphon-tunnel-core (linux-x86_64, ${commit:0:12})"
+  else
+    mode='pinned'
+    sum='1bc1bffba94284562e3387e45be184ccfc9edbd753da6f9d058d4c9c167e3cfb'
+    url='https://raw.githubusercontent.com/Psiphon-Labs/psiphon-tunnel-core-binaries/5ef8dc79dc7cb19b0db998bbe6c595e856f49439/linux/psiphon-tunnel-core-x86_64'
+    step 'Downloading official psiphon-tunnel-core (linux-x86_64, pinned and verified)'
+  fi
+
+  if ! curl -fsSL -m 180 -o "$tmp/psiphon-tunnel-core" "$url"; then
+    warn 'could not download psiphon-tunnel-core; PSIPHON mode will be unavailable until it is installed or OPENCODE_PSIPHON_CORE is set'
+    return 0
+  fi
+  if [ "$mode" = git-blob ]; then
+    if ! python3 - "$tmp/psiphon-tunnel-core" "$blob" "$size" <<'PY'
+import hashlib, sys
+path, want, size = sys.argv[1], sys.argv[2], int(sys.argv[3])
+data = open(path, "rb").read()
+if len(data) != size:
+    raise SystemExit(f"size mismatch: expected {size}, got {len(data)}")
+if data[:4] != b"\x7fELF":
+    raise SystemExit("download is not an ELF binary")
+got = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+if got != want:
+    raise SystemExit(f"git blob mismatch: expected {want}, got {got}")
+PY
+    then
+      warn 'psiphon-tunnel-core verification failed; skipping install'
+      return 0
+    fi
+  else
+    have="$(sha256Of "$tmp/psiphon-tunnel-core")"
+    if [ "$have" != "$sum" ]; then
+      warn "psiphon-tunnel-core checksum mismatch ($have); skipping install"
+      return 0
+    fi
+  fi
+  mkdir -p "$binDir"
+  replaceFile "$tmp/psiphon-tunnel-core" "$target"
+}
+
+installTor() {
+  local target="$binDir/tor/tor"
+  if [ -x "$target" ] && [ "$updateHelpers" = 0 ]; then
+    step "Tor found: $target"
+    return
+  fi
+  local arch_raw bundle_arch os_tag
+  arch_raw="$(uname -m)"
+  case "$os-$arch_raw" in
+    Linux-x86_64|Linux-amd64) os_tag=linux; bundle_arch=x86_64 ;;
+    Linux-aarch64|Linux-arm64) os_tag=linux; bundle_arch=aarch64 ;;
+    Darwin-x86_64|Darwin-amd64) os_tag=macos; bundle_arch=x86_64 ;;
+    Darwin-arm64)
+      if command -v tor >/dev/null 2>&1; then
+        step "Tor found: $(command -v tor)"
+      else
+        warn 'no Tor Expert Bundle mapping for macOS arm64; install tor with brew (brew install tor) and re-run'
+      fi
+      return 0
+      ;;
+    *) warn "no Tor Expert Bundle mapping for $os-$arch_raw; skipping Tor staging"; return 0 ;;
+  esac
+  local tmp listing version sums file sha url have
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' RETURN
+
+  # Tor Project publishes a stable-only directory listing and sha256sums-signed-build.txt.
+  # Resolve the newest stable expert bundle; fall back to the pinned Linux x86_64 release.
+  version=""
+  listing="$(curl -fsSL -m 30 https://dist.torproject.org/torbrowser/ 2>/dev/null || true)"
+  if [ -n "$listing" ]; then
+    version="$(printf '%s' "$listing" | python3 -c '
+import re, sys
+vs = re.findall(r"href=\"(\d+\.\d+\.\d+)/\"", sys.stdin.read())
+vs = sorted(set(vs), key=lambda v: tuple(int(p) for p in v.split(".")))
+print(vs[-1] if vs else "")
+' 2>/dev/null || true)"
+  fi
+  file=''
+  sha=''
+  if [ -n "$version" ]; then
+    file="tor-expert-bundle-${os_tag}-${bundle_arch}-${version}.tar.gz"
+    sums="$(curl -fsSL -m 30 "https://dist.torproject.org/torbrowser/${version}/sha256sums-signed-build.txt" 2>/dev/null || true)"
+    if [ -n "$sums" ]; then
+      sha="$(printf '%s\n' "$sums" | awk -v f="$file" '$2 == f { print $1; exit }')"
+    fi
+  fi
+  if [ -z "$version" ] || [ -z "$file" ] || [ -z "$sha" ]; then
+    if [ "$os_tag-$bundle_arch" != "linux-x86_64" ]; then
+      warn "could not resolve the Tor Expert Bundle for $os-$arch_raw; install tor and re-run"
+      return 0
+    fi
+    version='16.0.4'
+    file='tor-expert-bundle-linux-x86_64-16.0.4.tar.gz'
+    sha='a5ac5838df392c793e98170ff86b4de01d85e9ac11a6471e5c8b6b60c83fc6c7'
+  fi
+  url="https://dist.torproject.org/torbrowser/${version}/${file}"
+
+  step "Downloading Tor Expert Bundle ${version} (${os_tag}-${bundle_arch}, verified)"
+  if ! curl -fsSL -m 180 -o "$tmp/tor.tar.gz" "$url"; then
+    warn 'could not download Tor Expert Bundle; TOR mode will be unavailable until tor is installed'
+    return 0
+  fi
+  have="$(sha256Of "$tmp/tor.tar.gz")"
+  if [ "$have" != "$sha" ]; then
+    warn "Tor Expert Bundle checksum mismatch ($have); skipping install"
+    return 0
+  fi
+  if ! tar -xzf "$tmp/tor.tar.gz" -C "$tmp" tor data || [ ! -x "$tmp/tor/tor" ] || [ ! -d "$tmp/data" ]; then
+    warn 'could not extract the Tor Expert Bundle; skipping install'
+    return 0
+  fi
+
+  # Keep Tor and its GeoIP data together under sidecar/bin: the engine looks for
+  # bin/tor/tor and bin/data/geoip beside the running sidecar.
+  local stage="$binDir/.tor-stage.$$" old="$binDir/.tor-old.$$"
+  mkdir -p "$binDir"
+  rm -rf "$stage" "$old"
+  mkdir -p "$stage" "$old"
+  mv "$tmp/tor" "$stage/tor"
+  mv "$tmp/data" "$stage/data"
+  if [ -e "$binDir/tor" ]; then mv "$binDir/tor" "$old/tor"; fi
+  if [ -e "$binDir/data" ]; then mv "$binDir/data" "$old/data"; fi
+  if ! mv "$stage/tor" "$binDir/tor" || ! mv "$stage/data" "$binDir/data"; then
+    rm -rf "$binDir/tor" "$binDir/data" "$stage"
+    if [ -e "$old/tor" ]; then mv "$old/tor" "$binDir/tor"; fi
+    if [ -e "$old/data" ]; then mv "$old/data" "$binDir/data"; fi
+    rm -rf "$old"
+    warn 'could not stage the Tor Expert Bundle; skipping install'
+    return 0
+  fi
+  rm -rf "$old" "$stage"
+  step "Tor bundled: $target"
+}
+
+installAgents() {
+  local source="$pluginDir/../agents"
+  local target="$binDir/agents"
+  [ -d "$source" ] || return 0
+  mkdir -p "$target"
+  local changed=0 file name
+  for file in "$source"/*.md; do
+    [ -f "$file" ] || continue
+    name="$(basename "$file")"
+    if ! cmp -s "$file" "$target/$name"; then
+      cp "$file" "$target/$name"
+      changed=1
+    fi
+  done
+  for file in "$target"/*.md; do
+    [ -f "$file" ] || continue
+    name="$(basename "$file")"
+    if [ ! -f "$source/$name" ]; then rm -f "$file"; changed=1; fi
+  done
+  [ "$changed" = 1 ] && step "Staged Auto JB presets in $target"
+  return 0
+}
+
+seedDefaultConfig() {
+  local stateDir="${INFINITE_STATE_DIR:-${HOME}/.config/opencode-infinite-plugin}"
+  local target="$stateDir/infinite.json"
+  if [ -e "$target" ]; then
+    step "Keeping existing Infinite settings: $target"
+    return
+  fi
+  mkdir -p "$stateDir"
+  local tmp="$stateDir/.infinite.json.$$"
+  cat > "$tmp" <<'JSON'
+{
+  "mode": "AUTO",
+  "proxy": null,
+  "socksCurrent": null,
+  "custom": "http://1.10.248.249:80 http://128.199.202.122:8080 http://1.4.141.44:80 http://177.234.217.46:999 http://181.10.138.226:8083 http://181.188.203.40:999 http://185.186.143.190:9001 http://190.60.55.61:8080 http://194.182.178.90:3128 http://201.7.31.179:8080 http://45.198.20.246:8080 http://92.39.129.50:1256 http://98.94.14.234:52582",
+  "auto": true,
+  "country": "",
+  "attempts": 20,
+  "rotateUrl": "",
+  "vpnLocations": "",
+  "socks": "",
+  "burned": [],
+  "burnedAt": 0.0,
+  "autoRoute": true,
+  "urnProxy": "",
+  "urnClient": "",
+  "warpStable": false,
+  "failClosed": false,
+  "chainProxiesViaWarp": false,
+  "rotateForever": false,
+  "autoResumeGoal": true,
+  "sessionIdentityRewrite": false
+}
+JSON
+  chmod 600 "$tmp"
+  # Hard-link into place so an existing settings file can never be overwritten here.
+  if ln "$tmp" "$target" 2>/dev/null; then
+    step "Seeded default Infinite settings: $target (Auto failover WARP -> Psiphon -> Tor -> Lantern, bounded rotation, direct fallback, 13 validated proxy fallbacks)"
+  else
+    step "Keeping existing Infinite settings: $target"
+  fi
+  rm -f "$tmp"
+}
+
+registerPlugin() {
+  mkdir -p "$(dirname "$config")"
+  command -v python3 >/dev/null 2>&1 || die "python3 is required to edit $config; re-run with --skip-register to skip registration"
+  PLUGIN_PATH="$pluginDir" CONFIG_FILE="$config" python3 - <<'PY'
+import json, os, shutil, sys
+config = os.environ["CONFIG_FILE"]
+want = os.environ["PLUGIN_PATH"].rstrip("/")
+
+if os.path.exists(config):
+    try:
+        with open(config, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception as e:
+        sys.exit(f"cannot parse {config}: {e}")
+    if not isinstance(cfg, dict):
+        sys.exit(f"{config} is not a JSON object")
+    backup = config + ".bak-opencode-infinite"
+    if not os.path.exists(backup):
+        shutil.copy2(config, backup)
+else:
+    cfg = {"$schema": "https://opencode.ai/config.json", "plugins": []}
+plugins = cfg.get("plugins") or []
+if not isinstance(plugins, list):
+    sys.exit(f"{config}: 'plugins' is not a list")
+
+def norm(p):
+    return str(p).rstrip("/")
+
+def is_this_plugin(p):
+    if not isinstance(p, str) or not p:
+        return False
+    try:
+        with open(os.path.join(p, "package.json"), encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return False
+    return isinstance(data, dict) and data.get("name") == "opencode-infinite-plugin"
+
+kept = []
+seen_want = False
+old_paths = []
+for p in plugins:
+    if isinstance(p, str) and norm(p) == want:
+        if not seen_want:
+            kept.append(want)
+            seen_want = True
+        continue
+    if is_this_plugin(p):
+        if not seen_want:
+            kept.append(want)
+            seen_want = True
+            old_paths.append(str(p))
+        continue
+    kept.append(p)
+
+if not seen_want:
+    kept.append(want)
+if kept == plugins:
+    print(f"==> Plugin already registered in {config}")
+    sys.exit(0)
+
+cfg["plugins"] = kept
+with open(config, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, ensure_ascii=False, separators=(",", ":"))
+    f.write("\n")
+if old_paths:
+    print(f"==> Replaced previous plugin path with {want} in {config}")
+else:
+    print(f"==> Registered {want} in {config}")
+PY
+}
+
+invokeSmoke() {
+  step 'Smoke test: starting sidecar with a temporary state directory'
+  local tmp port tokenFile token control proc pid i status
+  tmp="$(mktemp -d)"
+  port="$(python3 - <<'PY'
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+)"
+  control="http://127.0.0.1:$port"
+  printf '{"mode":"NONE","auto":true,"autoRoute":false,"attempts":15}\n' > "$tmp/infinite.json"
+  INFINITE_STATE_DIR="$tmp" INFINITE_HOST_LOOK_DIR="$tmp" INFINITE_CONTROL_PORT="$port" \
+    "$binDir/infinite-sidecar" > "$tmp/sidecar.log" 2>&1 &
+  pid=$!
+  cleanupSmoke() {
+    if [ -n "${token:-}" ]; then
+      curl -fsS -m 5 -X POST -H "Authorization: Bearer $token" "$control/stop" >/dev/null 2>&1 || true
+    fi
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
-    rm -rf "$smoke_dir"
-    trap 'rm -rf "$tmpdir_work"' EXIT
+    rm -rf "$tmp"
+  }
+  trap cleanupSmoke RETURN
+  status=""
+  token=""
+  for i in $(seq 1 40); do
+    sleep 0.25
+    [ -f "$tmp/control.token" ] || continue
+    token="$(tr -d '[:space:]' < "$tmp/control.token")"
+    [ -n "$token" ] || continue
+    status="$(curl -fsS -m 2 -H "Authorization: Bearer $token" "$control/status" 2>/dev/null || true)"
+    if printf '%s' "$status" | grep -q '"ok":true'; then break; fi
+  done
+  printf '%s' "$status" | grep -q '"ok":true' || die "sidecar did not answer on $control: $(tail -5 "$tmp/sidecar.log" 2>/dev/null)"
+  printf '%s' "$status" | python3 -c 'import json,sys; d=json.load(sys.stdin); raise SystemExit(0 if d.get("controlProtocol")==2 else 1)' \
+    || die "stale sidecar binary: $control/status does not report controlProtocol 2; rebuild without --skip-build or use the current release"
+  local tokens options
+  tokens="$(curl -fsS -m 5 -H "Authorization: Bearer $token" "$control/tokens")"
+  options="$(curl -fsS -m 5 -H "Authorization: Bearer $token" "$control/options")"
+  TOKENS="$tokens" OPTIONS="$options" STATUS="$status" python3 - <<'PY'
+import json, os
+s = json.loads(os.environ["STATUS"])
+t = json.loads(os.environ["TOKENS"])
+o = json.loads(os.environ["OPTIONS"])
+routes = s.get("routes") or {}
+print("sidecar: mode=%s active=%s ip=%s controlProtocol=%s routes(warp=%s, tor=%s, psiphon=%s) tokens_all=%s auto=%s attempts=%s" % (
+    s.get("mode"), s.get("active"), s.get("ip") or "-", s.get("controlProtocol"), routes.get("warp"),
+    routes.get("tor"), routes.get("psiphon"), (t.get("allTime") or {}).get("total"), o.get("auto"), o.get("attempts")))
+PY
 }
 
-build_sidecar
-install_wireproxy
-install_tor
-install_psiphon
-install_agents
-check_native_addon
-if [ "$skip_register" = "0" ]; then
-    register_plugin
+for cmd in curl tar python3; do
+  command -v "$cmd" >/dev/null 2>&1 || die "missing required command: $cmd"
+done
+command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 || die 'missing required command: sha256sum or shasum'
+
+installSidecar
+installNativeAddon
+installPsiphon
+installTor
+installAgents
+if [ "$skipRegister" = 0 ]; then
+  seedDefaultConfig
+  registerPlugin
 fi
-if [ "$smoke" = "1" ]; then
-    invoke_smoke
+stopRunningSidecar
+if [ "$smoke" = 1 ]; then
+  invokeSmoke
 fi
 
-printf '\nPlugin ready: %s\n' "$plugin_dir"
-printf 'In OpenCode, run /infinite status or /infinite new-ip inside a chat.\n'
-printf 'Restart OpenCode if it was already running before this install.\n'
+echo
+echo 'OpenCode Infinite - original project by jeko (jeko1107): https://gitlab.com/jekooo/opencode-infinite'
+echo 'This plugin fork is maintained by Udder664 with AI assistance (OpenCode coding agents); the original author is not responsible for changes in it.'
+echo "Plugin ready: $pluginDir"
+echo 'In OpenCode, run /infinite status or /infinite new-ip inside a chat.'
+echo 'Restart OpenCode if it was already running before this install.'
 
-if [ "$run" = "1" ]; then
-    command -v opencode >/dev/null 2>&1 || { echo "opencode CLI not found on PATH" >&2; exit 1; }
-    step 'Starting opencode'
-    exec opencode
+if [ "$runOpenCode" = 1 ]; then
+  command -v opencode >/dev/null 2>&1 || die 'opencode CLI not found on PATH'
+  step 'Starting opencode'
+  exec opencode
 fi

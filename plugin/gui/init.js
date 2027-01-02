@@ -348,7 +348,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
     actions.toast = toast;
 
-    // Checks the signed plugin-update manifest on GitLab. Failures are kept out of the UI
+    // Checks the signed plugin-update manifest on the fork's GitHub main branch. Failures are kept out of the UI
     // (version row only) and never offer an update unless the RSA signature verifies.
     actions.checkUpdate = async (force) => {
         if (state.disposed || updateChecking) return;

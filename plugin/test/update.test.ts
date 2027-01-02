@@ -31,7 +31,8 @@ describe("plugin updater", () => {
         // The fixture is the last published signed release; a local version bump is only
         // signed on publish, so the manifest version can lag update.VERSION.
         expect(verified.manifest.version).toMatch(/^\d+\.\d+\.\d+$/);
-        expect(verified.manifest.archive).toBe(`opencode-infinite-plugin-${verified.manifest.version}.zip`);
+        expect(verified.manifest.archives["windows-x64"]).toBeUndefined();
+        expect(verified.manifest.archives["linux-x64"].archive).toBe(`opencode-infinite-plugin-${verified.manifest.version}-linux-x64.tar.gz`);
 
         const tamperedManifest = new Uint8Array(manifestBytes);
         tamperedManifest[10] ^= 1;
@@ -51,14 +52,22 @@ describe("plugin updater", () => {
                 return { ok: false, status: 404 };
             },
         };
-    const same = await update.checkForUpdate(http, verifiedVersion());
+    const same = await update.checkForUpdate(http, verifiedVersion(), "linux-x64");
     expect(same.ok).toBe(true);
     expect(same.available).toBe(false);
 
-        const older = await update.checkForUpdate(http, "0.0.1");
-        expect(older.ok).toBe(true);
-        expect(older.available).toBe(true);
-        expect(older.available && older.sha256).toBe(verifiedSha());
+        const linux = await update.checkForUpdate(http, "0.0.1", "linux-x64");
+        expect(linux.ok).toBe(true);
+        expect(linux.available && linux.archiveName).toBe(`opencode-infinite-plugin-${verifiedVersion()}-linux-x64.tar.gz`);
+        expect(linux.available && linux.sha256).toBe(verifiedSha("linux-x64"));
+
+        // Windows builds are discontinued: no update is offered for that platform.
+        const windows = await update.checkForUpdate(http, "0.0.1", "windows-x64");
+        expect(windows.ok).toBe(true);
+        expect(windows.available).toBe(false);
+
+        const unsupported = await update.checkForUpdate(http, "0.0.1", null);
+        expect(unsupported.ok).toBe(false);
 
         const badHttp = {
             async FetchAsync(request: { url: string }) {
@@ -66,30 +75,30 @@ describe("plugin updater", () => {
                 return { ok: true, status: 200, bytes: new Uint8Array(Buffer.from("AAAA")) };
             },
         };
-        const bad = await update.checkForUpdate(badHttp, "0.0.1");
+        const bad = await update.checkForUpdate(badHttp, "0.0.1", "linux-x64");
         expect(bad.ok).toBe(false);
     });
 
     test("release notes are validated and fetched for the matching tag", async () => {
         expect(update.releaseTag("0.8.0")).toBe("plugin-v0.8.0");
-        expect(update.releaseUrl("0.8.0")).toBe("https://gitlab.com/jekooo/opencode-infinite/-/releases/plugin-v0.8.0");
+        expect(update.releaseUrl("0.8.0")).toBe("https://github.com/Udder664/opencode-infinite/releases/tag/plugin-v0.8.0");
         expect(() => update.releaseTag("bad")).toThrow();
         expect(() => update.releaseUrl("0.8.0.1")).toThrow();
 
         const body = JSON.stringify({
             tag_name: "plugin-v0.8.0",
             name: "OpenCode Infinite plugin v0.8.0",
-            released_at: "2026-12-27T18:00:00.000Z",
-            description: "## What's in 0.8.0\n- usage dashboard",
+            published_at: "2026-12-27T18:00:00.000Z",
+            body: "## What's in 0.8.0\n- usage dashboard",
         });
         const parsed = update.parseReleaseNotes(body, "0.8.0");
         expect(parsed.ok).toBe(true);
         expect(parsed.notes.tag).toBe("plugin-v0.8.0");
         expect(parsed.notes.description).toContain("usage dashboard");
-        expect(parsed.notes.url).toBe("https://gitlab.com/jekooo/opencode-infinite/-/releases/plugin-v0.8.0");
+        expect(parsed.notes.url).toBe("https://github.com/Udder664/opencode-infinite/releases/tag/plugin-v0.8.0");
 
-        expect(update.parseReleaseNotes('{"tag_name":"plugin-v0.8.1","description":"x"}', "0.8.0").ok).toBe(false);
-        expect(update.parseReleaseNotes('{"tag_name":"plugin-v0.8.0","description":"  "}', "0.8.0").ok).toBe(false);
+        expect(update.parseReleaseNotes('{"tag_name":"plugin-v0.8.1","body":"x"}', "0.8.0").ok).toBe(false);
+        expect(update.parseReleaseNotes('{"tag_name":"plugin-v0.8.0","body":"  "}', "0.8.0").ok).toBe(false);
         expect(update.parseReleaseNotes("not json", "0.8.0").ok).toBe(false);
         expect(update.parseReleaseNotes(body, "bad").ok).toBe(false);
 
@@ -113,8 +122,9 @@ describe("plugin updater", () => {
         const script = update.buildUpdateScript("0.7.3", hash);
         expect(script).toContain("$version='0.7.3'");
         expect(script).toContain(`$want='${hash}'`);
-        expect(script).toContain("opencode-infinite-plugin-0.7.3.zip");
-        expect(script).toContain("-SkipBuild");
+        expect(script).toContain("opencode-infinite-plugin-0.7.3-windows-x64.zip");
+        expect(script).toContain("https://github.com/Udder664/opencode-infinite/releases/download/plugin-v0.7.3/opencode-infinite-plugin-0.7.3-windows-x64.zip");
+        expect(script).toContain("-SkipBuild -NoPrompt -SkipTerminal");
         expect(script).toContain("Set-PluginRegistration (Join-Path $stage 'plugin')");
         expect(script).toContain("Previous '+$version+' folder is in use; installing to '+$stage");
         expect(script).not.toContain("install-release.ps1");
@@ -128,9 +138,11 @@ describe("plugin updater", () => {
         expect(script.startsWith("#!/bin/sh")).toBe(true);
         expect(script).toContain(`version='0.7.3'`);
         expect(script).toContain(`want='${hash}'`);
-        expect(script).toContain("opencode-infinite-plugin-0.7.3.zip");
+        expect(script).toContain("opencode-infinite-plugin-0.7.3-linux-x64.tar.gz");
+        expect(script).toContain("https://github.com/Udder664/opencode-infinite/releases/download/plugin-v0.7.3/opencode-infinite-plugin-0.7.3-linux-x64.tar.gz");
         expect(script).toContain("install.sh");
         expect(script).toContain("--skip-build");
+        expect(script).toContain("tar -xzf");
         expect(script).toContain("sha256sum");
         expect(script).toContain("opencode-infinite-plugin");
         expect(script).not.toContain("install.ps1");
@@ -141,9 +153,9 @@ describe("plugin updater", () => {
     });
 });
 
-function verifiedSha(): string {
+function verifiedSha(platform: "windows-x64" | "linux-x64"): string {
   const verified = update.verifySignedManifest(manifestBytes, signatureBytes);
-  return verified.manifest.sha256;
+  return verified.manifest.archives[platform].sha256;
 }
 
 function verifiedVersion(): string {

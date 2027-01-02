@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
+import { resolve } from "node:path"
 import { panelLines, tokensText } from "../src/panellines"
 
 describe("tui panel helpers", () => {
@@ -51,5 +53,11 @@ describe("tui panel helpers", () => {
 
   test("tokensText handles a missing payload", () => {
     expect(tokensText(null)).toContain("sidecar did not answer")
+  })
+
+  test("tui.tsx does not redeclare the imported tokensText helper", () => {
+    const source = readFileSync(resolve(import.meta.dir, "../src/tui.tsx"), "utf8")
+    expect(source).toMatch(/import \{[^}]*\btokensText\b[^}]*\} from "\.\/panellines"/)
+    expect(source).not.toMatch(/\bfunction\s+tokensText\s*\(/)
   })
 })

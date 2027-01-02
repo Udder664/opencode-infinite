@@ -762,9 +762,12 @@ pub async fn dispatch(
             let mut next = eng::get_options().unwrap_or_else(|_| json!({}));
             if let Some(obj) = next.as_object_mut() {
                 obj.insert("auto".into(), Value::Bool(true));
+                obj.insert("autoRoute".into(), Value::Bool(true));
+                obj.insert("failClosed".into(), Value::Bool(false));
+                obj.insert("attempts".into(), Value::from(20));
                 obj.insert("rotateForever".into(), Value::Bool(false));
-                obj.insert("autoResumeGoal".into(), Value::Bool(false));
-                obj.insert("sessionIdentityRewrite".into(), Value::Bool(true));
+                obj.insert("autoResumeGoal".into(), Value::Bool(true));
+                obj.insert("sessionIdentityRewrite".into(), Value::Bool(false));
                 obj.insert("country".into(), Value::String(String::new()));
                 obj.insert("custom".into(), Value::String(String::new()));
             }

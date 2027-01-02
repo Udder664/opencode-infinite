@@ -61,10 +61,12 @@ const WARM_UNITS: [&str; 3] = [
 ];
 const WARM_TURN_TIMEOUT: Duration = Duration::from_secs(25);
 
+// Fork default: warmup is opt-in so a fresh IP is not spent on three ~120KB probe turns
+// unless explicitly enabled with OPENCODE_INFINITE_WARM_IP=1 (true/on).
 fn warm_ip_enabled_from(raw: Option<&str>) -> bool {
-    !matches!(
+    matches!(
         raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-        Some("0" | "false" | "off")
+        Some("1" | "true" | "on")
     )
 }
 
@@ -2394,9 +2396,10 @@ mod probe_session_tests {
         assert!(p.starts_with("alpha beta "));
         assert!(p.ends_with("\nReply with exactly: ok"));
 
-        assert!(warm_ip_enabled_from(None));
+        assert!(!warm_ip_enabled_from(None));
         assert!(warm_ip_enabled_from(Some("1")));
         assert!(warm_ip_enabled_from(Some("true")));
+        assert!(warm_ip_enabled_from(Some(" ON ")));
         assert!(!warm_ip_enabled_from(Some("0")));
         assert!(!warm_ip_enabled_from(Some("false")));
         assert!(!warm_ip_enabled_from(Some(" OFF ")));

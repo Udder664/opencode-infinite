@@ -1,5 +1,5 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process"
-import { existsSync } from "node:fs"
+import { existsSync, readFileSync, readdirSync, readlinkSync } from "node:fs"
 import { connect } from "node:net"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
@@ -672,16 +672,72 @@ function listenerPidsWindows(): number[] {
   }
 }
 
-function listenerPidsUnix(): number[] {
+function listenerPidsLinux(): number[] {
+  const portHex = CONTROL_PORT.toString(16).toUpperCase().padStart(4, "0")
+  const inodes = new Set<string>()
+  for (const table of ["/proc/net/tcp", "/proc/net/tcp6"]) {
+    let text = ""
+    try {
+      text = readFileSync(table, "utf8")
+    } catch {
+      continue
+    }
+    for (const line of text.split("\n").slice(1)) {
+      const cols = line.trim().split(/\s+/)
+      if (cols.length < 10 || cols[3] !== "0A") continue
+      if (!cols[1].toUpperCase().endsWith(`:${portHex}`)) continue
+      inodes.add(cols[9])
+    }
+  }
+  if (!inodes.size) return []
+  let entries: string[]
   try {
-    const out = execFileSync("lsof", ["-nP", `-iTCP:${CONTROL_PORT}`, "-sTCP:LISTEN", "-t"], {
+    entries = readdirSync("/proc")
+  } catch {
+    return []
+  }
+  const pids: number[] = []
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue
+    const pid = Number(entry)
+    if (pid === process.pid) continue
+    try {
+      const exePath = readlinkSync(`/proc/${pid}/exe`).replace(/ \(deleted\)$/, "")
+      if (!isInfiniteSidecarName(exePath)) continue
+      for (const fd of readdirSync(`/proc/${pid}/fd`)) {
+        let target = ""
+        try {
+          target = readlinkSync(`/proc/${pid}/fd/${fd}`)
+        } catch {
+          continue
+        }
+        if (target.startsWith("socket:[") && inodes.has(target.slice(8, -1))) {
+          pids.push(pid)
+          break
+        }
+      }
+    } catch {
+      // Process exited or is not readable by this user.
+    }
+  }
+  return pids
+}
+
+function listenerPidsUnix(): number[] {
+  if (process.platform === "linux") return listenerPidsLinux()
+  try {
+    const out = execFileSync("ps", ["-eo", "pid=,args="], {
       encoding: "utf8",
       timeout: 5_000,
     })
-    return out
-      .split(/\s+/)
-      .map(Number)
-      .filter((pid) => Number.isInteger(pid) && pid > 0)
+    const pids: number[] = []
+    for (const line of out.split(/\r?\n/)) {
+      const match = /^\s*(\d+)\s+(.+)$/.exec(line)
+      if (!match) continue
+      const command = match[2].trim().replace(/ \(deleted\)$/, "")
+      if (isInfiniteSidecarName(command.split(/\s+/)[0])) pids.push(Number(match[1]))
+    }
+    return pids
   } catch {
     return []
   }
@@ -703,6 +759,9 @@ function processName(pid: number): string {
     }
   }
   try {
+    if (process.platform === "linux") {
+      return path.basename(readlinkSync(`/proc/${pid}/exe`).replace(/ \(deleted\)$/, ""))
+    }
     return execFileSync("ps", ["-p", String(pid), "-o", "comm="], { encoding: "utf8", timeout: 5_000 }).trim()
   } catch {
     return ""

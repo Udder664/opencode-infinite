@@ -238,15 +238,36 @@ pub async fn disconnect_client(client: String) -> Result<serde_json::Value, Stri
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use super::client_exes;
     use super::{client_name, pick_location, status_says_connected};
 
     #[test]
     fn status_answers_are_read_right() {
         assert!(status_says_connected("Connected to se-got-wg-001 in Gothenburg, Sweden"));
         assert!(status_says_connected("Connect state: Connected"));
+        assert!(status_says_connected("mullvad status: connected"));
         assert!(!status_says_connected("Disconnected"));
         assert!(!status_says_connected("Connect state: Disconnected"));
         assert!(!status_says_connected(""));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_clients_use_cli_paths() {
+        assert_eq!(
+            client_exes("MULLVAD"),
+            &["/usr/bin/mullvad", "/usr/local/bin/mullvad", "mullvad"][..]
+        );
+        assert_eq!(
+            client_exes("WINDSCRIBE"),
+            &[
+                "/usr/bin/windscribe-cli",
+                "/usr/local/bin/windscribe-cli",
+                "windscribe-cli"
+            ][..]
+        );
+        assert!(client_exes("OTHER").is_empty());
     }
 
     #[test]

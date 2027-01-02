@@ -385,7 +385,7 @@ function basicPage(view, env) {
                 !!opt.autoResumeGoal, (on) => actions.saveOptions({ autoResumeGoal: on }), busy),
             toggleRow(ui, "inf-t-identity-rewrite", "Rewrite session IDs",
                 "Rotates session IDs when switching IP. Turn off if cache hits drop.",
-                opt.sessionIdentityRewrite !== false, (on) => actions.saveOptions({ sessionIdentityRewrite: on }), busy),
+                opt.sessionIdentityRewrite === true, (on) => actions.saveOptions({ sessionIdentityRewrite: on }), busy),
         ]),
         group(ui, "inf-card-attempts", "Rotation tuning", "", [
             row(ui, "inf-row-country", "Exit country",
@@ -1082,7 +1082,7 @@ function renderUpdate(view, env) {
             },
             [
                 ui.text("Could not load release notes", { size: 14, weight: "semibold", color: g.textStrong }),
-                ui.text(notes.error || "GitLab did not answer.", { size: 12, color: g.textWeak, wrap: true }),
+                ui.text(notes.error || "GitHub did not answer.", { size: 12, color: g.textWeak, wrap: true }),
                 ui.text("You can retry, open the release page, or still install v" + target + " from the signed manifest.", {
                     size: 12,
                     color: g.textWeak,
@@ -1138,7 +1138,7 @@ function renderUpdate(view, env) {
     }
     if (updateMod.parseVersion(target)) {
         buttons.push(
-            button(ui, "inf-update-release-page", "GitLab release", {
+            button(ui, "inf-update-release-page", "GitHub release", {
                 help: "Open the release page in your browser",
                 onPress: () => actions.openReleasePage(),
             }),

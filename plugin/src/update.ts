@@ -1,13 +1,13 @@
 // Signed plugin updater for the TUI/CLI half (Node/Bun).
 // Trust anchor: the same RSA-3072 public key compiled into gui/update.js. plugin-update.json on
-// GitLab main is trusted only with a valid PKCS#1 v1.5 SHA-256 signature from the offline release
-// key. Nothing fetched from the network is executed: the fixed updater script below (PowerShell
+// the fork's GitHub main branch is trusted only with a valid PKCS#1 v1.5 SHA-256 signature from
+// the offline release key. Nothing fetched from the network is executed: the fixed updater script below (PowerShell
 // on Windows, POSIX sh on Linux/macOS) downloads the release archive, hashes it against the
 // signed manifest and only then runs the installer from inside that verified archive.
 //
 // CROSS-REFERENCE: this is a faithful port of plugin/gui/update.js (Desktop Psychoscript half).
 // The two files must stay in sync on the trust anchor (PUBLIC_MODULUS_HEX / PUBLIC_EXPONENT),
-// the pinned GitLab URLs, the manifest schema, and buildUpdateScript. If you change one, change
+// the pinned GitHub URLs, the manifest schema, and the updater scripts. If you change one, change
 // the other, and keep test/update.test.ts green in both copies. The Desktop half cannot import
 // node:crypto (Psychoscript), which is why the logic is duplicated rather than shared.
 
@@ -21,32 +21,32 @@ import {
 
 // Installed plugin version. Mirrors plugin/package.json "version" and gui/update.js VERSION;
 // bump all three together when publishing a release.
-export const VERSION = "1.3.0"
+export const VERSION = "0.9.5"
 
-const PROJECT_ID = "88367491"
+export const FORK_REPO = "Udder664/opencode-infinite"
 export const MANIFEST_URL =
-  "https://gitlab.com/api/v4/projects/" + PROJECT_ID + "/repository/files/plugin-update.json/raw?ref=main"
+  "https://raw.githubusercontent.com/" + FORK_REPO + "/main/plugin-update.json"
 export const SIGNATURE_URL =
-  "https://gitlab.com/api/v4/projects/" + PROJECT_ID + "/repository/files/plugin-update.json.sig/raw?ref=main"
+  "https://raw.githubusercontent.com/" + FORK_REPO + "/main/plugin-update.json.sig"
 export const ARCHIVE_BASE =
-  "https://gitlab.com/api/v4/projects/" + PROJECT_ID + "/packages/generic/opencode-infinite-plugin"
-export const RELEASES_URL = "https://gitlab.com/api/v4/projects/" + PROJECT_ID + "/releases/plugin-v"
-export const RELEASE_WEB_BASE = "https://gitlab.com/jekooo/opencode-infinite/-/releases/plugin-v"
+  "https://github.com/" + FORK_REPO + "/releases/download/plugin-v"
+export const RELEASES_URL = "https://api.github.com/repos/" + FORK_REPO + "/releases/tags/plugin-v"
+export const RELEASE_WEB_BASE = "https://github.com/" + FORK_REPO + "/releases/tag/plugin-v"
 
 // Same trust anchor as gui/update.js — keep in sync (see header).
 export const PUBLIC_MODULUS_HEX =
-  "f4ae86ad8c26b2d3b39e5adb118bbbf7a97373695e6754b93f36a83d507282823" +
-  "b1fc99cc41d82be1a63d03ac72d375a2691bfaf6c13393c6532a61cb64c27ec35" +
-  "ca7e7929c10c6ec20d4dc28eb625eb2aa59f49fadeccb002096b78ee76b3b4968" +
-  "7606740513b13a023b6badb16bfa67d8112f7c214e9776a66e08a56b5dd49e79a" +
-  "ed6b02d1fefde57ff998da7a1273057692e8f3ac14c686e0a77a2c034583925b7" +
-  "288234948c3b6957e431e351e62705b380aa59c81553ce5d0466a46801a548510fb" +
-  "dcaf291f33022f0c8977e160cf15de8292320de126e2c3e41709a64a3d8be341fd" +
-  "968cf036fd8098a845e261dc7f127ffcf9a24f1888a45aa6f85d2e67bc18e826f" +
-  "460ac936b4aee910235407853c6a7c22c34101af2709cbf0ca4674aaccb3c2ab1" +
-  "d8a0296f0d7f214aee8d7a1f31a81ff61b7ab5e4c11c0b473f9c2938479895fff" +
-  "4146543b92f321d733d6a5894afadb3d4ef243e5666615f6da9d3e989bd6f7365" +
-  "796bb22dba58e7edca92a43c367786316defec560d1fbe16d1"
+  "9905bd32939cf6e828111066aca1a1c342d8daf8257a7649db8af53864b98e65" +
+  "ca8751ac24b168132a05b41df028e37d51a9649dbec6cbf10bb07c60aa9a1257" +
+  "0d16669f1f1a4c9db2961c86399ba37321b8581344db6638ad93ffbbcbb97ccc1" +
+  "f451eaaa6c464653a3b5428b34f7de24ebaf2b5bcec8b77ede061e194d83896dd" +
+  "72f0bdcf127dc3207a5ba2c9309882c9eced1d6a779535fe92925a6b532a4ac42" +
+  "189e3b503cfeb3a06c603cf1766b1cb2bf887dcc510cde1aff557af09b3fc356eb" +
+  "4b890ef9e5a4189cad96f280715b0ddf4e69a9749e0ecf81ec13a4a212b3568bc1" +
+  "fd455f3a57aa20869a100598323a4e2670abe8c0c984464237db3fbaaff0ae8dd9" +
+  "99d966cb8bdd77b812e6878a60f9eed399dbfd4649d2035a9b0cd24c134c61c64" +
+  "b531c943237745e62befb684641dde9c07a6c42f848e5dde21ba1eee95d9ac33e7" +
+  "df813c296e11100b195fd99207e1d4f182cf04e235febbc081e71fbcd29ff0dccb" +
+  "e7a82b66d915597d0f35c6f8b35401344189503babbc2c82d1"
 export const PUBLIC_EXPONENT = 65537
 
 export const MAX_MANIFEST_BYTES = 4096
@@ -54,11 +54,34 @@ export const MAX_SIGNATURE_BYTES = 2048
 const MAX_ARCHIVE_BYTES = 128 * 1024 * 1024
 const MAX_RELEASE_NOTES_BYTES = 64 * 1024
 
-export type Manifest = {
-  version: string
+// Linux-only fork release feed: Windows and macOS builds are no longer published.
+export const PLATFORMS = ["linux-x64"] as const
+export type PlatformTag = (typeof PLATFORMS)[number]
+
+export type ArchiveEntry = {
   archive: string
   sha256: string
   size: number
+}
+
+export type Manifest = {
+  version: string
+  archives: Record<PlatformTag, ArchiveEntry>
+}
+
+export function archiveName(version: string, platform: PlatformTag): string {
+  if (platform === "windows-x64") return `opencode-infinite-plugin-${version}-windows-x64.zip`
+  return `opencode-infinite-plugin-${version}-linux-x64.tar.gz`
+}
+
+export function detectPlatform(
+  platform: string | undefined = typeof process !== "undefined" ? process.platform : undefined,
+  arch: string | undefined = typeof process !== "undefined" ? process.arch : undefined,
+): PlatformTag | null {
+  if ((platform === "win32" || platform === "linux") && (arch === "x64" || arch === "" || arch === undefined)) {
+    return platform === "win32" ? "windows-x64" : "linux-x64"
+  }
+  return null
 }
 
 export type ManifestResult =
@@ -73,6 +96,7 @@ export type UpdateCheck =
       currentVersion: string
       version: string
       latestVersion: string
+      platform: PlatformTag
       archiveName: string
       sha256: string
       size: number
@@ -187,23 +211,33 @@ export function parseManifest(text: string): ManifestResult {
   if (typeof d.version !== "string" || !parseVersion(d.version)) {
     return { ok: false, error: "manifest version is invalid" }
   }
-  const archive = "opencode-infinite-plugin-" + d.version + ".zip"
-  if (d.archive !== archive) return { ok: false, error: "manifest archive name is invalid" }
-  if (typeof d.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(d.sha256)) {
-    return { ok: false, error: "manifest sha256 is invalid" }
+  const rawArchives = d.archives
+  if (!rawArchives || typeof rawArchives !== "object" || Array.isArray(rawArchives)) {
+    return { ok: false, error: "manifest archives are missing" }
   }
-  if (
-    typeof d.size !== "number" ||
-    !Number.isInteger(d.size) ||
-    d.size <= 0 ||
-    d.size > MAX_ARCHIVE_BYTES
-  ) {
-    return { ok: false, error: "manifest size is invalid" }
+  const archives = {} as Record<PlatformTag, ArchiveEntry>
+  for (const platform of PLATFORMS) {
+    const entry = (rawArchives as Record<string, unknown>)[platform]
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      return { ok: false, error: "manifest archive entry is missing for " + platform }
+    }
+    const e = entry as Record<string, unknown>
+    const expected = archiveName(d.version, platform)
+    if (e.archive !== expected) return { ok: false, error: "manifest archive name is invalid for " + platform }
+    if (typeof e.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(e.sha256)) {
+      return { ok: false, error: "manifest sha256 is invalid for " + platform }
+    }
+    if (
+      typeof e.size !== "number" ||
+      !Number.isInteger(e.size) ||
+      e.size <= 0 ||
+      e.size > MAX_ARCHIVE_BYTES
+    ) {
+      return { ok: false, error: "manifest size is invalid for " + platform }
+    }
+    archives[platform] = { archive: expected, sha256: e.sha256, size: e.size }
   }
-  return {
-    ok: true,
-    manifest: { version: d.version, archive, sha256: d.sha256, size: d.size },
-  }
+  return { ok: true, manifest: { version: d.version, archives } }
 }
 
 export function verifySignedManifest(manifestBytes: Uint8Array, signatureBytes: Uint8Array): ManifestResult {
@@ -237,21 +271,23 @@ async function fetchBytes(fetchFn: FetchLike, url: string, maxBytes: number): Pr
     method: "GET",
     signal: AbortSignal.timeout(20_000),
   })
-  if (!res) throw new Error("no response from GitLab")
-  if (!res.ok || res.status < 200 || res.status >= 300) throw new Error("GitLab answered HTTP " + res.status)
+  if (!res) throw new Error("no response from GitHub")
+  if (!res.ok || res.status < 200 || res.status >= 300) throw new Error("GitHub answered HTTP " + res.status)
   const buf = new Uint8Array(await res.arrayBuffer())
   if (buf.length > maxBytes) throw new Error("response is too large")
   return buf
 }
 
-// Fetch the signed manifest from the pinned GitLab project and compare its version with the
-// version compiled into this plugin. Any failure returns ok:false and never offers an update.
+// Fetch the signed manifest from the fork's pinned GitHub branch and compare its version with
+// the version compiled into this plugin. Any failure returns ok:false and never offers an update.
 export async function checkForUpdate(
   fetchFn: FetchLike = fetch,
   currentVersion: string = VERSION,
+  platform: PlatformTag | null = detectPlatform(),
 ): Promise<UpdateCheck> {
   const current = String(currentVersion || VERSION)
   if (!parseVersion(current)) return { ok: false, error: "current plugin version is invalid" }
+  if (!platform) return { ok: false, error: "updates are not published for this platform" }
   try {
     const [manifestBytes, signatureBytes] = await Promise.all([
       fetchBytes(fetchFn, MANIFEST_URL, MAX_MANIFEST_BYTES),
@@ -265,15 +301,26 @@ export async function checkForUpdate(
     if (cmp <= 0) {
       return { ok: true, available: false, currentVersion: current, latestVersion: manifest.version }
     }
+    const entry = manifest.archives[platform]
+    if (!entry) {
+      // No release is published for this platform: never offer a broken update.
+      return {
+        ok: true,
+        available: false,
+        currentVersion: current,
+        latestVersion: manifest.version,
+      }
+    }
     return {
       ok: true,
       available: true,
       currentVersion: current,
       version: manifest.version,
       latestVersion: manifest.version,
-      archiveName: manifest.archive,
-      sha256: manifest.sha256,
-      size: manifest.size,
+      platform,
+      archiveName: entry.archive,
+      sha256: entry.sha256,
+      size: entry.size,
     }
   } catch (error) {
     return { ok: false, error: String(error instanceof Error ? error.message : error) }
@@ -304,7 +351,12 @@ export function parseReleaseNotes(text: string, version: string): ReleaseNotesRe
   const d = data as Record<string, unknown>
   const tag = releaseTag(version)
   if (d.tag_name !== tag) return { ok: false, error: "release notes tag does not match " + tag }
-  const description = typeof d.description === "string" ? d.description.trim() : ""
+  const description =
+    typeof d.body === "string"
+      ? d.body.trim()
+      : typeof d.description === "string"
+        ? d.description.trim()
+        : ""
   if (!description) return { ok: false, error: "release notes are empty" }
   return {
     ok: true,
@@ -315,14 +367,19 @@ export function parseReleaseNotes(text: string, version: string): ReleaseNotesRe
         typeof d.name === "string" && d.name.trim()
           ? d.name.trim()
           : "OpenCode Infinite plugin v" + version,
-      releasedAt: typeof d.released_at === "string" ? d.released_at : "",
+      releasedAt:
+        typeof d.published_at === "string"
+          ? d.published_at
+          : typeof d.released_at === "string"
+            ? d.released_at
+            : "",
       description,
       url: releaseUrl(version),
     },
   }
 }
 
-// Fetch the GitLab release description shown on plugin-v<version>'s release page. The text is
+// Fetch the GitHub release description shown on plugin-v<version>'s release page. The text is
 // display-only markdown with no install authority; installation still requires the signed manifest.
 export async function fetchReleaseNotes(
   fetchFn: FetchLike = fetch,
@@ -354,7 +411,7 @@ export async function fetchReleaseNotes(
 export function buildUpdateScript(version: string, sha256: string): string {
   if (!parseVersion(version)) throw new Error("invalid update version")
   if (!/^[0-9a-f]{64}$/.test(String(sha256 || ""))) throw new Error("invalid update checksum")
-  const url = ARCHIVE_BASE + "/" + version + "/opencode-infinite-plugin-" + version + ".zip"
+  const url = ARCHIVE_BASE + version + "/" + archiveName(version, "windows-x64")
   const lines = [
     "$ErrorActionPreference='Stop'",
     "$ProgressPreference='SilentlyContinue'",
@@ -395,6 +452,15 @@ export function buildUpdateScript(version: string, sha256: string): string {
     "  if(-not (Test-Path -LiteralPath $toml -PathType Leaf)){return $false}",
     "  try{return [bool]([regex]::IsMatch([IO.File]::ReadAllText($toml),'(?m)^\\s*id\\s*=\\s*\"opencode-infinite\"\\s*$'))}catch{return $false}",
     "}",
+    "function Copy-Helpers([string]$From,[string]$To){",
+    "  if(-not (Test-Path -LiteralPath $From -PathType Container)){return}",
+    "  New-Item -ItemType Directory -Force -Path $To|Out-Null",
+    "  foreach($name in @('psiphon-tunnel-core.exe','tor','data')){",
+    "    $src=Join-Path $From $name",
+    "    $dst=Join-Path $To $name",
+    "    if((Test-Path -LiteralPath $src) -and -not (Test-Path -LiteralPath $dst)){try{Copy-Item -LiteralPath $src -Destination $dst -Recurse -Force}catch{}}",
+    "  }",
+    "}",
     "function Set-PluginRegistration([string]$Target){",
     "  $config=$env:OPENCODE_CONFIG",
     "  if(-not $config){$config=Join-Path $env:USERPROFILE '.config\\opencode\\opencode.json'}",
@@ -431,7 +497,14 @@ export function buildUpdateScript(version: string, sha256: string): string {
     "  $pending=Join-Path $versions ($version+'.tmp-'+[guid]::NewGuid().ToString('N'))",
     "  Note 'Extracting...'",
     "  Expand-Archive -LiteralPath $zip -DestinationPath $pending -Force",
-    "  if(-not (Test-Path -LiteralPath (Join-Path $pending 'plugin\\install.ps1') -PathType Leaf)){throw 'installer missing after extract'}",
+    "  $installDir=$pending",
+    "  if(-not (Test-Path -LiteralPath (Join-Path $pending 'plugin\\install.ps1') -PathType Leaf)){",
+    "    $installDir=''",
+    "    foreach($c in @(Get-ChildItem -LiteralPath $pending -Directory -ErrorAction SilentlyContinue)){",
+    "      if(Test-Path -LiteralPath (Join-Path $c.FullName 'plugin\\install.ps1') -PathType Leaf){$installDir=$c.FullName;break}",
+    "    }",
+    "  }",
+    "  if(-not $installDir -or -not (Test-Path -LiteralPath (Join-Path $installDir 'plugin\\install.ps1') -PathType Leaf)){throw 'installer missing after extract'}",
     "  if(Test-Path -LiteralPath $stage){",
     "    try{Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction Stop}",
     "    catch{",
@@ -441,10 +514,14 @@ export function buildUpdateScript(version: string, sha256: string): string {
     "      Note ('Previous '+$version+' folder is in use; installing to '+$stage)",
     "    }",
     "  }",
-    "  Move-Item -LiteralPath $pending -Destination $stage",
+    "  Move-Item -LiteralPath $installDir -Destination $stage",
+    "  if(Test-Path -LiteralPath $pending){Remove-Item -LiteralPath $pending -Recurse -Force -ErrorAction SilentlyContinue}",
     "  $pending=''",
+    "  $newBin=Join-Path $stage 'plugin\\sidecar\\bin'",
+    "  foreach($p in $before){Copy-Helpers (Join-Path $p 'sidecar\\bin') $newBin}",
+    "  Copy-Helpers (Join-Path $root 'plugin\\sidecar\\bin') $newBin",
     "  Note 'Installing...'",
-    "  & (Join-Path $stage 'plugin\\install.ps1') -SkipBuild",
+    "  & (Join-Path $stage 'plugin\\install.ps1') -SkipBuild -NoPrompt -SkipTerminal",
     "  Set-PluginRegistration (Join-Path $stage 'plugin')",
     "  foreach($d in @(Get-ChildItem -LiteralPath $versions -Directory -ErrorAction SilentlyContinue)){",
     "    if($d.FullName -ieq $stage){continue}",
@@ -492,7 +569,7 @@ function shSingleQuoted(value: string): string {
 export function buildShellUpdateScript(version: string, sha256: string): string {
   if (!parseVersion(version)) throw new Error("invalid update version")
   if (!/^[0-9a-f]{64}$/.test(String(sha256 || ""))) throw new Error("invalid update checksum")
-  const url = ARCHIVE_BASE + "/" + version + "/opencode-infinite-plugin-" + version + ".zip"
+  const url = ARCHIVE_BASE + version + "/" + archiveName(version, "linux-x64")
   const lines = [
     "#!/bin/sh",
     "set -eu",
@@ -518,8 +595,15 @@ export function buildShellUpdateScript(version: string, sha256: string): string 
     'stage="$versions/$version"',
     'pending=$(mktemp -d "${TMPDIR:-/tmp}/oc-infinite-${version}-XXXXXX")',
     "note 'Extracting...'",
-    'unzip -qo "$zip" -d "$pending"',
-    'if [ ! -f "$pending/plugin/install.sh" ]; then note \'Update failed: installer missing after extract\'; exit 1; fi',
+    'tar -xzf "$zip" -C "$pending"',
+    'src="$pending"',
+    'if [ ! -f "$src/plugin/install.sh" ]; then',
+    '  src=""',
+    '  for d in "$pending"/*; do',
+    '    if [ -d "$d" ] && [ -f "$d/plugin/install.sh" ]; then src="$d"; break; fi',
+    '  done',
+    'fi',
+    'if [ -z "$src" ] || [ ! -f "$src/plugin/install.sh" ]; then note \'Update failed: installer missing after extract\'; exit 1; fi',
     'if [ -e "$stage" ]; then',
     "  rm -rf \"$stage\" 2>/dev/null || {",
     "    n=2",
@@ -528,14 +612,21 @@ export function buildShellUpdateScript(version: string, sha256: string): string 
     "    note \"Previous $version folder is in use; installing to $stage\"",
     "  }",
     "fi",
-    'mv "$pending" "$stage"',
+    'mv "$src" "$stage"',
+    'rm -rf "$pending"',
     "pending=''",
+    "for oldbin in \"$root/plugin/sidecar/bin\" \"$versions\"/*/plugin/sidecar/bin; do",
+    '  [ -d "$oldbin" ] || continue',
+    '  for name in psiphon-tunnel-core tor data; do',
+    '    if [ -e "$oldbin/$name" ] && [ ! -e "$stage/plugin/sidecar/bin/$name" ]; then cp -a "$oldbin/$name" "$stage/plugin/sidecar/bin/$name" 2>/dev/null || true; fi',
+    '  done',
+    'done',
     "note 'Installing...'",
     "if [ ! -x \"$stage/plugin/sidecar/bin/infinite-sidecar\" ]; then",
     '  if [ -f "$stage/plugin/sidecar/bin/infinite-sidecar.exe" ]; then note \'Update failed: release archive carries no sidecar for this OS; cannot build offline\'; exit 1; fi',
-    "  sh \"$stage/plugin/install.sh\"",
+    "  bash \"$stage/plugin/install.sh\"",
     "else",
-    '  sh "$stage/plugin/install.sh" --skip-build',
+    '  bash "$stage/plugin/install.sh" --skip-build',
     "fi",
     'chmod +x "$stage/plugin/sidecar/bin/infinite-sidecar" 2>/dev/null || true',
     "note 'Updated. Restart OpenCode to load the new version.'",

@@ -1,7 +1,11 @@
 {
   "schema": 1,
-  "version": "1.3.0",
-  "archive": "opencode-infinite-plugin-1.3.0.zip",
-  "sha256": "2e5c22c8d82cfc95a7fee7bb8a65eeb42279fdee755729424982cd2d14265ff0",
-  "size": 19538975
+  "version": "0.9.5",
+  "archives": {
+    "linux-x64": {
+      "archive": "opencode-infinite-plugin-0.9.5-linux-x64.tar.gz",
+      "sha256": "eaadc915b63292a3d639dd6eabcb4800082d8a87385f44c4aa0ba24ea5065071",
+      "size": 4585331
+    }
+  }
 }

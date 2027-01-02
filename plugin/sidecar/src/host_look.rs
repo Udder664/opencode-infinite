@@ -328,6 +328,14 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn test_bg_path(name: &str) -> String {
+        if cfg!(target_os = "windows") {
+            format!(r"C:\pics\{name}")
+        } else {
+            format!("/home/user/pics/{name}")
+        }
+    }
+
     #[test]
     fn merge_keeps_unknown_keys_and_clamps() {
         let mut target = json!({ "bgOpacity": 7, "futureKey": { "keep": true } })
@@ -335,7 +343,7 @@ mod tests {
             .unwrap()
             .clone();
         let patch = json!({
-            "bgPath": "C:/pics/wall.gif",
+            "bgPath": test_bg_path("wall.gif"),
             "bgOpacity": 140,
             "bgBlur": 3.6,
             "bgFit": "fit",
@@ -361,6 +369,18 @@ mod tests {
         assert!(target.get("unknown").is_none());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn linux_absolute_background_paths_are_accepted() {
+        let mut target = Map::new();
+        let patch = json!({ "bgPath": "/home/user/Pictures/wall.webp" })
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(merge_patch(&mut target, &patch).unwrap(), 1);
+        assert_eq!(target["bgPath"], json!("/home/user/Pictures/wall.webp"));
+    }
+
     #[test]
     fn invalid_values_fail_closed() {
         let mut target = Map::new();
@@ -383,13 +403,14 @@ mod tests {
         // Exercise the file helpers directly; env overrides are global and already covered by smoke tests.
         let (mut look, exists) = read_object(&file).unwrap();
         assert!(exists);
-        let applied = merge_patch(&mut look, json!({ "bgPath": "C:/pics/new.gif", "bgOpacity": 7 }).as_object().unwrap()).unwrap();
+        let new_bg = test_bg_path("new.gif");
+        let applied = merge_patch(&mut look, json!({ "bgPath": new_bg, "bgOpacity": 7 }).as_object().unwrap()).unwrap();
         assert_eq!(applied, 2);
         let text = serde_json::to_string_pretty(&Value::Object(look.clone())).unwrap();
         write_atomic(&file, &text).unwrap();
         let (again, exists) = read_object(&file).unwrap();
         assert!(exists);
-        assert_eq!(again["bgPath"], json!("C:/pics/new.gif"));
+        assert_eq!(again["bgPath"], json!(new_bg));
         assert_eq!(again["bgOpacity"], json!(7));
         assert_eq!(again["keepMe"], json!(42));
         let _ = std::fs::remove_dir_all(&dir);

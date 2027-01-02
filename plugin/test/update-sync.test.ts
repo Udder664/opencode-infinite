@@ -20,21 +20,17 @@ const pkg = JSON.parse(readFileSync(resolve(pluginDir, "package.json"), "utf8"))
   version: string
 }
 
-const PINNED_PROJECT_ID = "88367491"
+const FORK_REPO = "Udder664/opencode-infinite"
 const PROBE_VERSION = "9.9.9"
 const PROBE_SHA256 = "b".repeat(64)
-
-function pinnedProjectId(source: string): string {
-  const match = /PROJECT_ID\s*=\s*"(\d+)"/.exec(source)
-  if (!match) throw new Error("PROJECT_ID pin not found")
-  return match[1]
-}
 
 describe("updater sync guard (src/update.ts vs gui/update.js)", () => {
   test("trust anchor and pinned URLs are identical in both copies", () => {
     expect(tui.PUBLIC_MODULUS_HEX).toBe(gui.PUBLIC_MODULUS_HEX)
     expect(tui.PUBLIC_MODULUS_HEX).toMatch(/^[0-9a-f]{768}$/)
     expect(tui.PUBLIC_EXPONENT).toBe(gui.PUBLIC_EXPONENT)
+    expect(tui.PUBLIC_EXPONENT).toBe(65537)
+    expect(tui.FORK_REPO).toBe(gui.FORK_REPO)
     expect(tui.MANIFEST_URL).toBe(gui.MANIFEST_URL)
     expect(tui.SIGNATURE_URL).toBe(gui.SIGNATURE_URL)
     expect(tui.ARCHIVE_BASE).toBe(gui.ARCHIVE_BASE)
@@ -42,14 +38,15 @@ describe("updater sync guard (src/update.ts vs gui/update.js)", () => {
     expect(tui.RELEASE_WEB_BASE).toBe(gui.RELEASE_WEB_BASE)
   })
 
-  test("the GitLab project pin is the same literal in both sources and in every URL", () => {
-    expect(pinnedProjectId(tuiSource)).toBe(PINNED_PROJECT_ID)
-    expect(pinnedProjectId(guiSource)).toBe(PINNED_PROJECT_ID)
-    for (const url of [tui.MANIFEST_URL, tui.SIGNATURE_URL, tui.ARCHIVE_BASE, tui.RELEASES_URL]) {
-      expect(url).toContain(`/projects/${PINNED_PROJECT_ID}/`)
-    }
-    expect(tui.MANIFEST_URL).toContain("plugin-update.json/raw?ref=main")
-    expect(tui.SIGNATURE_URL).toContain("plugin-update.json.sig/raw?ref=main")
+  test("the fork feed URL is the same literal in both sources and never points at upstream GitLab", () => {
+    expect(tui.FORK_REPO).toBe(FORK_REPO)
+    expect(tuiSource).not.toContain("gitlab.com")
+    expect(guiSource).not.toContain("gitlab.com")
+    expect(tui.MANIFEST_URL).toBe(`https://raw.githubusercontent.com/${FORK_REPO}/main/plugin-update.json`)
+    expect(tui.SIGNATURE_URL).toBe(`https://raw.githubusercontent.com/${FORK_REPO}/main/plugin-update.json.sig`)
+    expect(tui.ARCHIVE_BASE).toBe(`https://github.com/${FORK_REPO}/releases/download/plugin-v`)
+    expect(tui.RELEASES_URL).toBe(`https://api.github.com/repos/${FORK_REPO}/releases/tags/plugin-v`)
+    expect(tui.RELEASE_WEB_BASE).toBe(`https://github.com/${FORK_REPO}/releases/tag/plugin-v`)
   })
 
   test("VERSION matches package.json in both copies", () => {
@@ -63,9 +60,11 @@ describe("updater sync guard (src/update.ts vs gui/update.js)", () => {
     )
     // The probe values really land in the template (not a same-empty-string accident).
     const script = tui.buildUpdateScript(PROBE_VERSION, PROBE_SHA256)
-    expect(script).toContain(`opencode-infinite-plugin-${PROBE_VERSION}.zip`)
+    expect(script).toContain(`opencode-infinite-plugin-${PROBE_VERSION}-windows-x64.zip`)
     expect(script).toContain(PROBE_SHA256)
     expect(script).toContain("install.ps1")
+    expect(script).toContain("-SkipBuild -NoPrompt -SkipTerminal")
+    expect(script).not.toContain("install-release.ps1")
   })
 
   test("buildShellUpdateScript produces the identical POSIX script from the same inputs", () => {
@@ -75,6 +74,7 @@ describe("updater sync guard (src/update.ts vs gui/update.js)", () => {
     const script = tui.buildShellUpdateScript(PROBE_VERSION, PROBE_SHA256)
     expect(script).toContain(`version='${PROBE_VERSION}'`)
     expect(script).toContain(`want='${PROBE_SHA256}'`)
+    expect(script).toContain(`opencode-infinite-plugin-${PROBE_VERSION}-linux-x64.tar.gz`)
     expect(script).toContain("install.sh")
   })
 

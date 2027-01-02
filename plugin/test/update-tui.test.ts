@@ -28,7 +28,7 @@ const root = resolve(import.meta.dir, "..", "..")
 const manifestBytes = new Uint8Array(readFileSync(resolve(root, "plugin-update.json")))
 const signatureBytes = new Uint8Array(readFileSync(resolve(root, "plugin-update.json.sig")))
 
-const fakeGitLab: FetchLike = async (url) => {
+const fakeGitHub: FetchLike = async (url) => {
   if (url === MANIFEST_URL) return new Response(manifestBytes, { status: 200 })
   if (url === SIGNATURE_URL) return new Response(signatureBytes, { status: 200 })
   return new Response("nope", { status: 404 })
@@ -57,7 +57,8 @@ describe("tui updater (src/update.ts)", () => {
  // The fixture is the last published signed release; a local bump is signed only on
  // publish, so the manifest version can lag VERSION.
  expect(verified.manifest.version).toMatch(/^\d+\.\d+\.\d+$/)
- expect(verified.manifest.archive).toBe(`opencode-infinite-plugin-${verified.manifest.version}.zip`)
+ expect(verified.manifest.archives["windows-x64"]).toBeUndefined()
+ expect(verified.manifest.archives["linux-x64"].archive).toBe(`opencode-infinite-plugin-${verified.manifest.version}-linux-x64.tar.gz`)
     // The embedded trust anchor must be the real RSA-3072 key (768 hex chars, exponent 65537).
     expect(PUBLIC_MODULUS_HEX.length).toBe(768)
     expect(PUBLIC_EXPONENT).toBe(65537)
@@ -77,25 +78,45 @@ describe("tui updater (src/update.ts)", () => {
     expect(verifySignatureWithKey(tamperedManifest, sig, PUBLIC_MODULUS_HEX, PUBLIC_EXPONENT)).toBe(false)
   })
 
-  test("parseManifest validates the schema-1 fields", () => {
+  test("parseManifest validates the schema-1 per-platform fields", () => {
     const good = JSON.stringify({
       schema: 1,
       version: "0.8.0",
-      archive: "opencode-infinite-plugin-0.8.0.zip",
-      sha256: "a".repeat(64),
-      size: 123,
+      archives: {
+        "linux-x64": {
+          archive: "opencode-infinite-plugin-0.8.0-linux-x64.tar.gz",
+          sha256: "b".repeat(64),
+          size: 456,
+        },
+      },
     })
     expect(parseManifest(good).ok).toBe(true)
     expect(parseManifest("not json").ok).toBe(false)
     expect(parseManifest(JSON.stringify({ schema: 2 })).ok).toBe(false)
     expect(
       parseManifest(
-        JSON.stringify({ schema: 1, version: "0.8.0", archive: "evil.zip", sha256: "a".repeat(64), size: 1 }),
+        JSON.stringify({
+          schema: 1,
+          version: "0.8.0",
+          archives: {
+            "linux-x64": { archive: "evil.zip", sha256: "a".repeat(64), size: 1 },
+          },
+        }),
       ).ok,
     ).toBe(false)
     expect(
       parseManifest(
-        JSON.stringify({ schema: 1, version: "0.8.0", archive: "opencode-infinite-plugin-0.8.0.zip", sha256: "zz", size: 1 }),
+        JSON.stringify({
+          schema: 1,
+          version: "0.8.0",
+          archives: {
+            "linux-x64": {
+              archive: "opencode-infinite-plugin-0.8.0-linux-x64.tar.gz",
+              sha256: "zz",
+              size: 1,
+            },
+          },
+        }),
       ).ok,
     ).toBe(false)
   })
@@ -103,20 +124,28 @@ describe("tui updater (src/update.ts)", () => {
   test("update check offers only a newer verified manifest", async () => {
     const verified = verifySignedManifest(manifestBytes, signatureBytes)
     if (!verified.ok) throw new Error("fixture manifest must verify")
-    const same = await checkForUpdate(fakeGitLab, verified.manifest.version)
+    const same = await checkForUpdate(fakeGitHub, verified.manifest.version, "linux-x64")
     expect(same.ok).toBe(true)
     if (same.ok) expect(same.available).toBe(false)
 
-    const older = await checkForUpdate(fakeGitLab, "0.7.0")
+    // Windows builds are discontinued: no update is offered for that platform.
+    const windows = await checkForUpdate(fakeGitHub, "0.7.0", "windows-x64")
+    expect(windows.ok).toBe(true)
+    if (windows.ok) expect(windows.available).toBe(false)
+
+    const older = await checkForUpdate(fakeGitHub, "0.7.0", "linux-x64")
     expect(older.ok).toBe(true)
     if (older.ok && older.available) {
       expect(older.version).toBe(verified.manifest.version)
+      expect(older.archiveName).toBe(`opencode-infinite-plugin-${verified.manifest.version}-linux-x64.tar.gz`)
       expect(older.sha256).toMatch(/^[0-9a-f]{64}$/)
     } else {
       throw new Error("expected an available update for an older current version")
     }
 
-    const bad = await checkForUpdate(async () => new Response("nope", { status: 404 }), VERSION)
+    const unsupported = await checkForUpdate(fakeGitHub, "0.7.0", null)
+    expect(unsupported.ok).toBe(false)
+    const bad = await checkForUpdate(async () => new Response("nope", { status: 404 }), VERSION, "linux-x64")
     expect(bad.ok).toBe(false)
   })
 
@@ -124,8 +153,8 @@ describe("tui updater (src/update.ts)", () => {
     const payload = JSON.stringify({
       tag_name: "plugin-v0.9.0",
       name: "OpenCode Infinite plugin v0.9.0",
-      released_at: "2026-01-01T00:00:00Z",
-      description: "Notes",
+      published_at: "2026-01-01T00:00:00Z",
+      body: "Notes",
     })
     const parsed = parseReleaseNotes(payload, "0.9.0")
     expect(parsed.ok).toBe(true)
@@ -146,12 +175,12 @@ describe("tui updater (src/update.ts)", () => {
   test("update script embeds only validated version and checksum", () => {
     const verified = verifySignedManifest(manifestBytes, signatureBytes)
     if (!verified.ok) throw new Error("fixture manifest must verify")
-    const hash = verified.manifest.sha256
+    const hash = verified.manifest.archives["linux-x64"].sha256
     const script = buildUpdateScript("0.7.3", hash)
     expect(script).toContain("$version='0.7.3'")
     expect(script).toContain(`$want='${hash}'`)
-    expect(script).toContain("packages/generic/opencode-infinite-plugin/0.7.3/opencode-infinite-plugin-0.7.3.zip")
-    expect(script).toContain("-SkipBuild")
+    expect(script).toContain("https://github.com/Udder664/opencode-infinite/releases/download/plugin-v0.7.3/opencode-infinite-plugin-0.7.3-windows-x64.zip")
+    expect(script).toContain("-SkipBuild -NoPrompt -SkipTerminal")
     expect(script).toContain("Set-PluginRegistration (Join-Path $stage 'plugin')")
     expect(script).toContain("Previous '+$version+' folder is in use; installing to '+$stage")
     expect(script).not.toContain("install-release.ps1")

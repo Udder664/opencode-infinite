@@ -9,7 +9,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-infinite-core = { path = "../../../opencode-app/crates/infinite-core" }
+infinite-core = { path = "../../sidecar/vendor/infinite-core" }
 napi = "3"
 napi-derive = "3"
 serde = "1"

@@ -163,7 +163,7 @@ function diagnosticsText(state, look) {
     } else {
         lines.push("sidecar: not answering on 127.0.0.1:18130");
     }
-    lines.push(`options: auto=${o.auto !== false} autoRoute=${!!o.autoRoute} attempts=${o.attempts ?? 15} country=${o.country || "(any)"} warpStable=${!!o.warpStable} failClosed=${!!o.failClosed} chainProxiesViaWarp=${!!o.chainProxiesViaWarp} rotateForever=${!!o.rotateForever} autoResumeGoal=${!!o.autoResumeGoal} sessionIdentityRewrite=${o.sessionIdentityRewrite !== false}`);
+    lines.push(`options: auto=${o.auto !== false} autoRoute=${!!o.autoRoute} attempts=${o.attempts ?? 15} country=${o.country || "(any)"} warpStable=${!!o.warpStable} failClosed=${!!o.failClosed} chainProxiesViaWarp=${!!o.chainProxiesViaWarp} rotateForever=${!!o.rotateForever} autoResumeGoal=${!!o.autoResumeGoal} sessionIdentityRewrite=${o.sessionIdentityRewrite === true}`);
     lines.push(`look: showAllModes=${!!look.showAllModes} verboseStatus=${!!look.verboseStatus} winDictation=${!!look.winDictation}`);
     if (state.diagnostics) {
         lines.push("--- engine log ---");
